@@ -287,6 +287,7 @@ def run_policy(
     initial_observation=None,
     success_check: Callable | None = None,
     on_frame: Callable | None = None,
+    recording_observer=None,
     language_instruction: str | None = None,
     http_client=None,
     trace=None,
@@ -311,6 +312,28 @@ def run_policy(
     if shared_vae and (action_horizon != 16 or not use_state or not mobile_base or base_encoding != "raw"):
         raise ValueError("shared VAE C requires H16/state15/mobile canonical raw15")
     rollout_error: BaseException | None = None
+    capture_tail, last_captured_F = 0, None
+
+    def record_capture(composite, phase, frontier, source_step=None):
+        nonlocal capture_tail, last_captured_F
+        capture_tail += 1
+        last_captured_F = frontier
+        try:
+            frame = composite.view()
+            frame.flags.writeable = False
+            recording_observer.try_capture(
+                {
+                    "capture_phase": phase,
+                    "source_seq": capture_tail,
+                    "F": frontier,
+                    "source_step": source_step,
+                    "monotonic_ns": str(time.monotonic_ns()),
+                },
+                frame,
+            )
+        except Exception:
+            # Capture remains unauthoritative and cannot change execution.
+            pass
     trace = trace if trace is not None else get_trace()
     if trace is not None:
         trace.event("measurement_coverage", egl_separate="unavailable", env_step_includes_render=True)
@@ -402,13 +425,18 @@ def run_policy(
             observation_ready_ns = trace.now_ns() if trace is not None else None
         if control is not None:
             control.bound(g2_runtime)
-        init_comp = compose_obs(obs).astype(np.uint8)
+        initial_composite = compose_obs(obs)
+        init_comp = initial_composite.astype(np.uint8)
+        recorded_composite = initial_composite if recording_observer is not None else None
         if save_png is not None:
             with open(save_png, "xb") as handle:
                 Image.fromarray(init_comp).save(handle, format="PNG")
         frames = [init_comp] if save_video is not None else []
         if on_frame is not None:
             on_frame(init_comp)
+        if recording_observer is not None:
+            frontier = episode.frontier
+            record_capture(init_comp, "INITIAL_F0" if frontier == 0 else "RESUME_FRONTIER", frontier)
         replans = episode.replans
         streak, queue, success, done_steps = 0, [], False, max_steps
         observe("executing")
@@ -421,7 +449,7 @@ def run_policy(
                 if shared_vae:
                     local_memory_client.start_replan(0, time.monotonic_ns())
                 with measured("observation_preprocess", source_step=step, stratum=stratum):
-                    comp = compose_obs(obs)
+                    comp = compose_obs(obs) if recorded_composite is None else recorded_composite.copy()
                     state_token = build_state_token(obs) if use_state and g2_runtime is None else None
                 with measured("boundary_history_drain", source_step=step, stratum=stratum):
                     local_payload = local_memory_client.payload(0) if local_memory_client is not None else None
@@ -541,7 +569,9 @@ def run_policy(
                 or getattr(local_memory_client, "history_k", action_horizon) == action_horizon
                 or local_memory_client.needs_history_image(step)
             )
-            pre_composite = compose_obs(obs).astype(np.uint8) if history_image else None
+            pre_composite = None
+            if history_image:
+                pre_composite = (compose_obs(obs) if recorded_composite is None else recorded_composite).astype(np.uint8)
             if mobile_base:
                 want = _ACTION_DIM_BY_ENCODING[base_encoding]
                 if a.shape[-1] != want:
@@ -633,10 +663,29 @@ def run_policy(
                     canonical_raw15=canonical_raw15,
                     submitted_env12=env_action,
                 )
-            if save_video is not None:
-                frames.append(compose_obs(obs).astype(np.uint8))
-            if on_frame is not None:
-                on_frame(compose_obs(obs).astype(np.uint8))
+            if recording_observer is None:
+                if save_video is not None:
+                    frames.append(compose_obs(obs).astype(np.uint8))
+                if on_frame is not None:
+                    on_frame(compose_obs(obs).astype(np.uint8))
+            elif save_video is not None or on_frame is not None:
+                recorded_composite = compose_obs(obs)
+                composite = recorded_composite.astype(np.uint8)
+                if save_video is not None:
+                    frames.append(composite)
+                if on_frame is not None:
+                    on_frame(composite.copy())
+                record_capture(composite, "POST_STEP", step + 1, step)
+            else:
+                recorded_composite = None
+                try:
+                    recorded_composite = compose_obs(obs)
+                    composite = recorded_composite.astype(np.uint8)
+                except Exception:
+                    capture_tail += 1
+                    last_captured_F = step + 1
+                else:
+                    record_capture(composite, "POST_STEP", step + 1, step)
             if (success_check or check_success)(env):
                 streak += 1
                 if streak >= latch:
@@ -658,6 +707,11 @@ def run_policy(
             pass
         raise
     finally:
+        if recording_observer is not None:
+            try:
+                recording_observer.try_finish(capture_tail, last_captured_F)
+            except Exception:
+                pass
         media_error = None
         try:
             if save_video is not None:

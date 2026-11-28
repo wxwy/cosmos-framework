@@ -13,7 +13,8 @@ from cosmos_framework.simulation.robocasa.render_devices import verify_current
 
 
 class SimSlot:
-    def __init__(self, cfg, *, factory=None):
+    def __init__(self, cfg, *, factory=None, recording_factory=None):
+        self.recording_factory = recording_factory
         self.cfg, self.factory = cfg, factory
         self.state = "IDLE"
         self.history = [self.state]
@@ -204,6 +205,13 @@ class SimSlot:
                 extra = dict(transaction_assignment=transaction_assignment, episode_deadline=episode_deadline)
             elif transaction_assignment is not None:
                 raise ValueError("legacy Slot cannot use transactional assignment")
+            if self.recording_factory is not None:
+                try:
+                    observer = self.recording_factory(attempt)
+                except Exception:
+                    observer = None
+                if observer is not None:
+                    extra["recording_observer"] = observer
             response = self.engine.execute(
                 attempt,
                 reset_index=reset_index,

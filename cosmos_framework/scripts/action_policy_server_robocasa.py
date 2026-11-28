@@ -1702,8 +1702,14 @@ class ActionModelService:
         from cosmos_framework.inference.robocasa_feature_trace import get_trace, span
 
         trace = get_trace()
+        recorded = None
+        if getattr(getattr(self, "transactions", None), "recording_source", None) is not None:
+            from cosmos_framework.inference.w7_policy_source import CapturedInputs
+
+            recorded = CapturedInputs()
         with (
             capture,
+            recorded if recorded is not None else nullcontext(),
             self._g2_generation_context(reqs, preps) as g2_kwargs,
             torch.inference_mode(),
             span("policy_native_generate", producer="policy"),
@@ -1718,6 +1724,8 @@ class ActionModelService:
                 **self._transaction_prefixes(updates, batch=True),
                 **g2_kwargs,
             )
+            if recorded is not None:
+                recorded.bind(reqs, preps, getattr(self, "g2_conditions", None), self.cfg.seed)
         if feature_mode:
             boundaries = (capture.boundary,) if n == 1 else capture.boundaries
             for update, boundary in zip(updates, boundaries, strict=True):
@@ -1753,7 +1761,7 @@ class ActionModelService:
                 except Exception as error:
                     log.warning("Optional media spool dropped: %s", type(error).__name__)
             media.append(candidate)
-        return BatchOutput(actions, tuple(media))
+        return BatchOutput(actions, tuple(media), recorded_inputs=recorded)
 
     def _transaction_prefixes(self, updates, *, batch):
         if self.local_memory_adapter.mode == "off":

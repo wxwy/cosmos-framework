@@ -43,6 +43,7 @@ class MediaCandidate:
 class BatchOutput:
     actions: list
     media: tuple = ()
+    recorded_inputs: object | None = None
 
 
 @dataclass(eq=False)
@@ -105,6 +106,9 @@ class BatchedSessionTransactions(SessionTransactions):
         ):
             raise ValueError("bounded positive media spool/drain settings required")
         super().__init__(adapter, None, quiesce, **kwargs)
+        from .w7_policy_source import PolicyWitness
+
+        self.recording_source = PolicyWitness.configured()
         self.generate_many, self.decode_media = generate_many, decode_media
         self.max_batch_size, self.wait_s = max_batch_size, batch_wait_ms / 1000
         self.media_spool_max_jobs, self.media_spool_max_bytes = media_spool_max_jobs, media_spool_max_bytes
@@ -621,6 +625,12 @@ class BatchedSessionTransactions(SessionTransactions):
                     self._requests_finished += len(members)
                     for t in members:
                         t.state = "COMMITTED"
+                if self.recording_source is not None:
+                    try:
+                        self.recording_source.offer(caches, output.recorded_inputs)
+                    except Exception:
+                        # Native commit and Local state are independent of the observer.
+                        logging.getLogger(__name__).warning("W7 Policy evidence offer failed")
             except BaseException as error:
                 for t in members:
                     stage = t.state
@@ -832,4 +842,8 @@ class BatchedSessionTransactions(SessionTransactions):
         with self._lock:
             self._cancel_media()
             self._changed.notify_all()
-        return super().close(timeout_s)
+        try:
+            return super().close(timeout_s)
+        finally:
+            if self.recording_source is not None:
+                self.recording_source.close()

@@ -129,6 +129,7 @@ class NativeEpisode:
         phase_callback=None,
         transaction_assignment=None,
         episode_deadline=None,
+        recording_observer=None,
     ):
         if not self.admitted or self.observation is None:
             raise ValueError("scene must be admitted before policy/Local")
@@ -344,6 +345,9 @@ class NativeEpisode:
                     }
                 if self.environment is not None and g2_options:
                     self.environment.attach_spatial(g2_options["g2_runtime"].native, binding)
+                if recording_observer is not None and g2_options:
+                    # Both profiles use the same native publication for Policy.
+                    g2_options["g2_runtime"].native.set_recording_observer(recording_observer)
                 with nullcontext() if self.trace is None else use_trace(self.trace):
                     success, steps, prompt = self.policy(
                         self.env,
@@ -365,6 +369,7 @@ class NativeEpisode:
                         http_client=http_client,
                         on_frame=(lambda frame: media_call("frame", frame)) if rollout_enabled else None,
                         video_fps=20,
+                        **({"recording_observer": recording_observer} if recording_observer is not None else {}),
                         **({"trace": self.trace} if self.trace is not None else {}),
                         **g2_options,
                         **edge_options,
