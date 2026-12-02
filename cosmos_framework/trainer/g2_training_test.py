@@ -523,3 +523,37 @@ def test_two_rank_cpu_stage_synchronization_and_actual_count_sum(tmp_path, disag
         state = json.loads((tmp_path / "0").read_text())
         assert state["effective_consumers"] == 10
         assert state["group_consumers"] == {"global": 10, "gen": 7, "action_adapter": 7}
+
+
+def test_stage_a_zero_cosine_anneal_schedule_and_resume():
+    sched = GroupSchedule(warmup_steps=2, decay="cosine", min_factor=0.05, horizon_steps=5)
+    plan = replace(
+        plan_fixture("R2", a=0, b=5, target=10),
+        global_schedule=sched,
+        gen_schedule=sched,
+        action_schedule=sched,
+    )
+    assert plan.total_steps == 5
+    assert plan.required_checkpoint_iterations == (5,)
+    model, optimizer, controller, live = setup_fixture(plan)
+    assert controller.stage == TrainingStage.TRAIN_B
+    assert controller.active_roles == frozenset((ParameterGroup.GLOBAL, ParameterGroup.GEN, ParameterGroup.ACTION))
+    lrs = []
+    for step in range(5):
+        lrs.append({g["g2_role"]: g["lr"] for g in optimizer.param_groups})
+        run_update(model, optimizer, controller, live, 2)
+        if step == 2:
+            saved = controller.state_dict()
+            resumed_model, resumed_opt, resumed_ctrl, _ = setup_fixture(plan)
+            resumed_ctrl.load_state_dict(saved)
+            assert resumed_ctrl.state_dict() == saved
+            assert {g["g2_role"]: g["lr"] for g in resumed_opt.param_groups} == {
+                g["g2_role"]: g["lr"] for g in optimizer.param_groups
+            }
+    assert lrs[0]["global"] == pytest.approx(5e-5 * 0.5)
+    assert lrs[1]["global"] == pytest.approx(5e-5)
+    assert lrs[2]["global"] == pytest.approx(5e-5)
+    assert lrs[4]["global"] == pytest.approx(5e-5 * 0.05)
+    assert lrs[4]["gen"] == pytest.approx(1e-5 * 0.05)
+    assert lrs[4]["action_adapter"] == pytest.approx(5e-5 * 0.05)
+    assert controller.state_dict()["group_updates"] == {"global": 5, "gen": 5, "action_adapter": 5}

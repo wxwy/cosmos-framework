@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -37,10 +38,35 @@ from cosmos_framework.trainer.g2_training import (
 )
 
 GLOBAL_PREFIXES = ("net.global_memory_reader.", "net.global_memory_projector.")
+VALID_INIT_MODES = ("g1_model_only", "r2_model_only")
 
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@dataclass(frozen=True)
+class FixedBatchPlanRecipe:
+    path: str
+    manifest_sha256: str
+    arm: str
+    identity: str
+
+    def __post_init__(self):
+        if type(self.path) is not str or not self.path:
+            raise ValueError("fixed_batch_plan.path must name the absolute plan package directory")
+        path = Path(self.path)
+        if not path.is_absolute() or str(path.resolve()) != self.path:
+            raise ValueError("fixed_batch_plan.path must be a canonical absolute directory path")
+        if self.arm != "M1" or not (
+            isinstance(self.manifest_sha256, str)
+            and re.fullmatch(r"[0-9a-f]{64}", self.manifest_sha256)
+        ):
+            raise ValueError("fixed_batch_plan requires the M1 arm and a lowercase manifest SHA256")
+        payload = {"arm": self.arm, "manifest_sha256": self.manifest_sha256}
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if self.identity != hashlib.sha256(encoded).hexdigest():
+            raise ValueError("fixed_batch_plan.identity differs from the arm and manifest")
 
 
 @dataclass(frozen=True)
@@ -55,10 +81,15 @@ class G2RunRecipe:
     g1_config_path: str
     g1_config_sha256: str
     save_iter: int
+    init_mode: str = "g1_model_only"
 
     def __post_init__(self):
+        if self.init_mode not in VALID_INIT_MODES:
+            raise ValueError(f"unsupported init_mode: {self.init_mode}")
         if (self.training.profile == "R2") != self.global_memory.enabled:
             raise ValueError("R1/R2 and Global enabled must agree")
+        if self.init_mode == "r2_model_only" and (self.training.profile != "R2" or not self.global_memory.enabled):
+            raise ValueError("r2_model_only initialization requires profile R2 with Global enabled")
         if self.training.text_recipe_identity != self.text.identity or self.text.cfg_dropout_rate != 0.1:
             raise ValueError("shared text identity/dropout=0.1 must be frozen in the plan")
         if (
@@ -88,13 +119,22 @@ class G2RunRecipe:
             body["training"] = G2TrainingPlan.from_dict(body["training"])
             body["text"] = StaticTaskTextRecipe(**body["text"])
             body["global_memory"] = GlobalMemoryConfig(**body["global_memory"])
+            if "fixed_batch_plan" in body:
+                spec = body["fixed_batch_plan"]
+                if type(spec) is not dict or set(spec) != {"path", "manifest_sha256", "arm", "identity"}:
+                    raise ValueError("fixed_batch_plan requires exact path, manifest_sha256, arm and identity")
+                body["fixed_batch_plan"] = FixedBatchPlanRecipe(**spec)
+                return G2FixedBatchRunRecipe(**body)
             return cls(**body)
         except (KeyError, TypeError) as error:
             raise ValueError(f"incomplete/unknown G2 recipe fields: {error}") from error
 
     @property
     def identity(self):
-        return g2_run_recipe_identity(asdict(self))
+        payload = asdict(self)
+        if self.init_mode == "g1_model_only":
+            payload.pop("init_mode", None)
+        return g2_run_recipe_identity(payload)
 
     def g1_snapshot(self):
         path = Path(self.g1_config_path)
@@ -152,6 +192,11 @@ class G2RunRecipe:
         names = FileSystemReader(checkpoint / "model").read_metadata().state_dict_metadata
         if not any(name.startswith("net.local_memory_runtime.") for name in names):
             raise ValueError("G1 initialization checkpoint is missing Local weights")
+        if self.init_mode == "r2_model_only":
+            if not all(any(name.startswith(prefix) for name in names) for prefix in GLOBAL_PREFIXES):
+                raise ValueError("r2_model_only initialization checkpoint is missing Global weights")
+        elif any(name.startswith(GLOBAL_PREFIXES) for name in names):
+            raise ValueError("g1_model_only initialization checkpoint must not contain Global weights")
 
     def overlay(self, config):
         saved = self.g1_snapshot()
@@ -219,6 +264,18 @@ class G2RunRecipe:
                 self.global_memory,
             ),
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class G2FixedBatchRunRecipe(G2RunRecipe):
+    """Keep the legacy recipe and its native serialization byte-equivalent."""
+
+    fixed_batch_plan: FixedBatchPlanRecipe
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.fixed_batch_plan, FixedBatchPlanRecipe) or self.training.profile != "R2":
+            raise ValueError("fixed_batch_plan requires an explicit R2 descriptor")
 
 
 def recipe_from_args(args) -> G2RunRecipe | None:
@@ -296,7 +353,12 @@ def install_g2_training(model, trainer, recipe: G2RunRecipe, report):
         expected_new = frozenset(name for name in model.state_dict() if name.startswith(GLOBAL_PREFIXES))
         if expected_new != frozenset(inventory["new_state_keys"]):
             raise ValueError("B's new Global state inventory disagrees with actual state_dict")
-        model._g2_new_global_state_names = expected_new
+        if recipe.init_mode == "r2_model_only":
+            model._g2_new_global_state_names = frozenset()
+            model._g2_required_global_state_names = expected_new
+        else:
+            model._g2_new_global_state_names = expected_new
+            model._g2_required_global_state_names = frozenset()
         trainer._g2_stage_controller, trainer._g2_text_recipe = controller, recipe.text
         trainer._required_checkpoint_iterations = recipe.training.required_checkpoint_iterations
         report["g2_actual_parameter_inventory"] = controller.inventory()

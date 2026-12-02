@@ -120,10 +120,11 @@ class G2TrainingPlan:
             )
         ):
             raise ValueError("formal initialization/data/split/text/state recipe identities are required")
+        if type(self.stage_a_steps) is not int or self.stage_a_steps < 0:
+            raise ValueError("S_A must be a nonnegative integer")
         if any(
             type(value) is not int or value < 1
             for value in (
-                self.stage_a_steps,
                 self.stage_b_steps,
                 self.target_effective_consumers,
                 self.b_stream,
@@ -131,7 +132,7 @@ class G2TrainingPlan:
                 self.world_size,
             )
         ):
-            raise ValueError("S_A/S_B, effective consumers and batch/GA/world must be explicitly positive")
+            raise ValueError("S_B, effective consumers and batch/GA/world must be explicitly positive")
         if (self.global_schedule is None) != (self.profile == "R1"):
             raise ValueError("R1 must have no Global schedule; R2 requires one")
         for role in self.roles:
@@ -170,6 +171,8 @@ class G2TrainingPlan:
     @property
     def required_checkpoint_iterations(self) -> tuple[int, ...]:
         # R1 retains equal GEN-update and equal-total-budget comparison points.
+        if self.stage_a_steps == 0:
+            return (self.total_steps,)
         return (
             (self.stage_b_steps, self.total_steps)
             if self.profile == "R1"
