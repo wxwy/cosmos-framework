@@ -641,11 +641,23 @@ class JobLifecycle:
                 out.write("\n")
 
 
-def _agree_preflight(args: argparse.Namespace):
+def _agree_preflight(args: argparse.Namespace, *, fixed_recipe_identity: str | None = None):
     """Collect errors before any rank can claim the namespace or construct Trainer."""
     result, error = None, None
     try:
-        result = preflight(args)
+        if fixed_recipe_identity is None:
+            result = preflight(args)
+            if "fixed_batch_plan" in result[0]:
+                raise ValueError("fixed batch plan recipe changed during preflight")
+        else:
+            result = preflight(args, fixed_rank=int(os.environ["RANK"]))
+            report = result[0]
+            if (
+                report.get("g2_recipe_identity") != fixed_recipe_identity
+                or report["training_identity"].get("g2_recipe_identity") != fixed_recipe_identity
+                or "fixed_batch_plan" not in report
+            ):
+                raise ValueError("fixed batch plan recipe changed during preflight")
         result[1].validate()
         result[1].freeze()
     except Exception as exc:
@@ -1134,7 +1146,30 @@ def _g2_runtime_loader(args: argparse.Namespace, recipe: Any) -> LoaderProfile |
     return LoaderProfile(workers, 1, True, 120.0 if timeout is None else timeout)
 
 
-def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindowLocalCatalog, Any]:
+def _rank_planner(catalog, args, recipe, *, rank):
+    fixed = getattr(recipe, "fixed_batch_plan", None)
+    geometry = dict(rank=rank, world_size=args.world_size, b_stream=args.b, active_ga=args.ga)
+    if fixed is None:
+        return ExactWindowRankPlanner(catalog, **geometry)
+
+    from cosmos_framework.model.generator.mot.robocasa_fixed_batch_plan import FixedBatchPlanRankPlanner
+
+    planner = FixedBatchPlanRankPlanner(
+        catalog, **geometry, seed=0, plan_root=Path(fixed.path),
+        manifest_sha256=fixed.manifest_sha256, arm=fixed.arm,
+    )
+    if (
+        planner.horizon != recipe.training.total_steps
+        or planner.horizon != args.max_iter
+        or planner.target_effective_consumers != recipe.training.target_effective_consumers
+    ):
+        raise ValueError("fixed batch plan horizon or target_effective_consumers differs from the native G2 recipe")
+    return planner
+
+
+def preflight(
+    args: argparse.Namespace, *, fixed_rank: int = 0
+) -> tuple[dict[str, Any], Any, ExactWindowLocalCatalog, Any]:
     g2_recipe = _g2_recipe(args)  # Required run fields are checked before CUDA/data access.
     spawn_profile = _g2_runtime_loader(args, g2_recipe)
     if getattr(args, "dataset_index_root", None) is None:
@@ -1260,7 +1295,8 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
     )
     if g2_recipe is not None:
         digest = _json_digest({"phase5": digest, "g2_recipe_identity": g2_recipe.identity})
-    planner = ExactWindowRankPlanner(catalog, rank=0, world_size=args.world_size, b_stream=args.b, active_ga=args.ga)
+    fixed = getattr(g2_recipe, "fixed_batch_plan", None)
+    planner = _rank_planner(catalog, args, g2_recipe, rank=fixed_rank if fixed is not None else 0)
     plan = planner.plan_window(planner.initial_frontier())
     report = {
         "lock": lock,
@@ -1309,6 +1345,13 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
             else {}
         ),
     }
+    if fixed is not None:
+        report["fixed_batch_plan"] = {
+            **dataclasses.asdict(fixed),
+            "mode": planner.mode,
+            "horizon": planner.horizon,
+            "target_effective_consumers": planner.target_effective_consumers,
+        }
     semantic = training_identity(args, config, report)
     loader_profile = profile_from_args(args)
     if loader_profile.workers:
@@ -1344,7 +1387,11 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
                     collate_grouped_native_batch((segment.consumer_payload[0][0],))
                     checked += 1
             if checked < 10:
+                if fixed is not None and planner.committed_steps(plan.candidate_frontier) == planner.horizon:
+                    break
                 plan = planner.plan_window(plan.candidate_frontier)
+        if fixed is not None:
+            report["fixed_batch_plan"]["snapshot_checked_requests"] = checked
     return report, config, catalog, dataset
 
 
@@ -1471,7 +1518,10 @@ def main(argv: list[str] | None = None) -> None:
         raise RuntimeError("训练要求匹配 world_size 的 CUDA torchrun")
     os.environ["IMAGINAIRE_OUTPUT_ROOT"] = str(args.output_root)
     distributed.init()
-    report, config, catalog, _ = _agree_preflight(args)
+    fixed = getattr(g2_recipe, "fixed_batch_plan", None)
+    report, config, catalog, _ = _agree_preflight(
+        args, **({"fixed_recipe_identity": g2_recipe.identity} if fixed is not None else {})
+    )
     rank = int(os.environ["RANK"])
     if rank == 0:
         print("[CorrectedV3][dataset_init] " + json.dumps(report["dataset_init"], sort_keys=True))
@@ -1493,7 +1543,7 @@ def main(argv: list[str] | None = None) -> None:
 
         trainer.g2_evidence_dir = job_namespace(args)
         install_g2_training(model, trainer, g2_recipe, report)
-    planner = ExactWindowRankPlanner(catalog, rank=rank, world_size=args.world_size, b_stream=args.b, active_ga=args.ga)
+    planner = _rank_planner(catalog, args, g2_recipe, rank=rank)
     producer = ExactWindowSegmentProducer(
         catalog,
         config_digest=report["config_digest"],

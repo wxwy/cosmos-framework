@@ -52,6 +52,12 @@ def _profile(window: GroupedLocalMemoryWindow) -> tuple[Any, ...]:
     )
 
 
+def _fixed_plan_identity(planner) -> dict[str, str] | None:
+    if getattr(planner, "mode", None) != "fixed_batch_plan_v1":
+        return None
+    return {"mode": planner.mode, "manifest_sha256": planner.manifest_sha256, "arm": planner.arm}
+
+
 def snapshot_grouped_local_state(
     window: GroupedLocalMemoryWindow, *, iteration: int, config_digest: str
 ) -> dict[str, Any]:
@@ -65,7 +71,13 @@ def snapshot_grouped_local_state(
         != {window.planner.rank * window.planner.b_stream + index for index in range(window.planner.b_stream)}
     ):
         raise RuntimeError("只能在成功 optimizer step 后保存 committed grouped 状态")
-    window.planner.validate_frontier(window.live.frontier)
+    fixed = _fixed_plan_identity(window.planner)
+    if fixed is None:
+        window.planner.validate_frontier(window.live.frontier)
+    else:
+        window.planner.validate_committed(
+            window.live.frontier, committed_steps=iteration, scheduler=window.live.scheduler._committed,
+        )
     sidecar = {
         identity.slot_id: (
             identity,
@@ -87,6 +99,7 @@ def snapshot_grouped_local_state(
         "frontier": window.live.frontier,
         "scheduler": window.live.scheduler._committed.copy(),
         "sidecar": sidecar,
+        **({"fixed_batch_plan": fixed} if fixed is not None else {}),
     }
 
 
@@ -96,20 +109,24 @@ def restore_grouped_local_state(
     """所有字段先在候选对象验证；最后一个引用赋值才改变 live。"""
     if window.plan is not None or window._candidate is not None or not isinstance(state, dict):
         raise RuntimeError("pending window 或非法 checkpoint 不可恢复")
+    fixed = _fixed_plan_identity(window.planner)
+    fields = {
+        "format",
+        "iteration",
+        "cache_manifest_sha256",
+        "cache_corpus_digest",
+        "source_binding_digest",
+        "config_digest",
+        "profile",
+        "frontier",
+        "scheduler",
+        "sidecar",
+    }
+    if fixed is not None:
+        fields.add("fixed_batch_plan")
     if (
-        set(state)
-        != {
-            "format",
-            "iteration",
-            "cache_manifest_sha256",
-            "cache_corpus_digest",
-            "source_binding_digest",
-            "config_digest",
-            "profile",
-            "frontier",
-            "scheduler",
-            "sidecar",
-        }
+        set(state) != fields
+        or state.get("fixed_batch_plan") != fixed
         or state["format"] != FORMAT
         or type(state["iteration"]) is not int
         or state["iteration"] != iteration
@@ -125,7 +142,10 @@ def restore_grouped_local_state(
     frontier, committed, saved = state["frontier"], state["scheduler"], state["sidecar"]
     if type(frontier) is not ExactWindowCatalogFrontier or type(committed) is not dict or type(saved) is not dict:
         raise ValueError("Local checkpoint frontier/scheduler/sidecar 类型不合法")
-    window.planner.validate_frontier(frontier)
+    if fixed is None:
+        window.planner.validate_frontier(frontier)
+    else:
+        window.planner.validate_committed(frontier, committed_steps=iteration, scheduler=committed)
     expected_slots = {window.planner.rank * window.planner.b_stream + index for index in range(window.planner.b_stream)}
     if set(committed) != expected_slots or not set(saved).issubset(expected_slots):
         raise ValueError("Local checkpoint stable slot 不完整或越界")

@@ -312,3 +312,57 @@ def test_actual_a_reader_b_mot_train_a_gradient_and_frozen_parameters(tmp_path, 
             sort_keys=True,
         )
     )
+
+
+def test_r2_model_only_recipe_identity_matches_raw_json_and_checkpoint_guards(tmp_path):
+    import torch.distributed.checkpoint as dcp
+
+    from cosmos_framework.model.generator.mot.g2_contracts import g2_run_recipe_identity
+
+    legacy = run_recipe_fixture(tmp_path, profile="R2")
+    legacy_raw = asdict(legacy)
+    legacy_raw.pop("init_mode")
+    assert legacy.identity == g2_run_recipe_identity(legacy_raw)
+
+    r2_init = replace(legacy, init_mode="r2_model_only")
+    r2_raw = asdict(r2_init)
+    r2_path = tmp_path / "r2_anneal.json"
+    r2_path.write_text(json.dumps(r2_raw, sort_keys=True))
+    loaded = G2RunRecipe.open(r2_path)
+    assert loaded == r2_init
+    assert loaded.identity == g2_run_recipe_identity(json.loads(r2_path.read_text()))
+    assert loaded.identity != legacy.identity
+
+    with pytest.raises(ValueError, match="r2_model_only"):
+        replace(run_recipe_fixture(tmp_path, profile="R1"), init_mode="r2_model_only")
+
+    g1_dir, r2_dir = tmp_path / "g1_ckpt", tmp_path / "r2_ckpt"
+    dcp.save(dict(TinyPolicy(False).state_dict()), checkpoint_id=g1_dir / "model", no_dist=True)
+    dcp.save(dict(TinyPolicy(True).state_dict()), checkpoint_id=r2_dir / "model", no_dist=True)
+    g1_sha = hashlib.sha256((g1_dir / "model/.metadata").read_bytes()).hexdigest()
+    r2_sha = hashlib.sha256((r2_dir / "model/.metadata").read_bytes()).hexdigest()
+
+    r2_ok = replace(r2_init, training=replace(r2_init.training, init_checkpoint_identity=r2_sha))
+    r2_ok.check_init_checkpoint(r2_dir)
+    r2_wrong_src = replace(r2_init, training=replace(r2_init.training, init_checkpoint_identity=g1_sha))
+    with pytest.raises(ValueError, match="missing Global"):
+        r2_wrong_src.check_init_checkpoint(g1_dir)
+    g1_wrong_src = replace(legacy, training=replace(legacy.training, init_checkpoint_identity=r2_sha))
+    with pytest.raises(ValueError, match="must not contain Global"):
+        g1_wrong_src.check_init_checkpoint(r2_dir)
+
+    model, trainer, report = TinyPolicy(True), SimpleNamespace(), {}
+    model.init_optimizer_scheduler = lambda cfg, sch: (
+        torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-5),
+        torch.optim.lr_scheduler.LambdaLR(
+            torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-5), lambda _: 1.0
+        ),
+    )
+    install_g2_training(model, trainer, r2_ok, report)
+    model.init_optimizer_scheduler(None, None)
+    assert model._g2_new_global_state_names == frozenset()
+    assert model._g2_required_global_state_names == frozenset(
+        name
+        for name in model.state_dict()
+        if name.startswith(("net.global_memory_reader.", "net.global_memory_projector."))
+    )

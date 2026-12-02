@@ -26,6 +26,7 @@ def validate_g1_model_inventory(
     source_shapes: Mapping[str, tuple[int, ...]],
     *,
     new_global_names: frozenset[str],
+    require_global_names: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     destination, source = set(destination_shapes), set(source_shapes)
     global_prefixes = ("net.global_memory_reader.", "net.global_memory_projector.")
@@ -33,9 +34,17 @@ def validate_g1_model_inventory(
         not name.startswith(global_prefixes) for name in new_global_names
     ):
         raise ValueError("new Global inventory must list exact destination net state names")
+    if not require_global_names.issubset(destination) or any(
+        not name.startswith(global_prefixes) for name in require_global_names
+    ):
+        raise ValueError("required Global inventory must list exact destination net state names")
+    if new_global_names & require_global_names:
+        raise ValueError("new and required Global inventories must be disjoint")
     if not any(name.startswith("net.local_memory_runtime.") for name in destination):
         raise ValueError("G1 warm-start requires the existing Local runtime")
     required = destination - new_global_names
+    if not require_global_names.issubset(required):
+        raise ValueError("required Global inventory must be loaded from source")
     missing = required - source
     # EMA is explicitly excluded by the inherited Phase5 model-only contract.
     unexpected = {name for name in source - required if not name.startswith("net_ema.")}
@@ -52,6 +61,7 @@ def validate_g1_model_inventory(
     return {
         "loaded_names": tuple(sorted(required)),
         "initialized_global_names": tuple(sorted(new_global_names)),
+        "global_loaded_names": tuple(sorted(name for name in required if name.startswith(global_prefixes))),
         "local_loaded_names": tuple(sorted(name for name in required if name.startswith("net.local_memory"))),
         "model_only": True,
     }
@@ -62,6 +72,7 @@ def load_g1_model_only(
     source_state: Mapping[str, torch.Tensor],
     *,
     new_global_names: frozenset[str],
+    require_global_names: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """CPU/small-model reference; strict load after validating *all* keys/shapes."""
     destination = model.state_dict()
@@ -71,6 +82,7 @@ def load_g1_model_only(
         {name: tuple(value.shape) for name, value in destination.items()},
         {name: tuple(value.shape) for name, value in source_state.items()},
         new_global_names=new_global_names,
+        require_global_names=require_global_names,
     )
     merged = {name: destination[name] if name in new_global_names else source_state[name] for name in destination}
     model.load_state_dict(merged, strict=True)
@@ -86,6 +98,9 @@ class G2ModelOnlyCheckpointer(SafeLocalDistributedCheckpointer):
             names = getattr(model, "_g2_new_global_state_names", None)
             if not isinstance(names, frozenset):
                 raise ValueError("model owner must declare exact new Global state inventory")
+            required_global_names = getattr(model, "_g2_required_global_state_names", frozenset())
+            if not isinstance(required_global_names, frozenset):
+                raise ValueError("model owner must declare exact required Global state inventory")
 
             def validate():
                 reader = self.get_storage_reader(source.path.rstrip("/") + "/model", source)
@@ -95,6 +110,7 @@ class G2ModelOnlyCheckpointer(SafeLocalDistributedCheckpointer):
                     {name: tuple(value.shape) for name, value in target.items()},
                     {name: tuple(value.size) for name, value in metadata.items() if hasattr(value, "size")},
                     new_global_names=names,
+                    require_global_names=required_global_names,
                 )
                 # The inherited DCP planner uses substring skips. Prove the
                 # exact list cannot accidentally skip any existing tensor.

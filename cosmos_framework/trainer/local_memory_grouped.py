@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from contextlib import nullcontext
+from functools import wraps
 from typing import Any
 
 import torch
@@ -53,6 +54,34 @@ def collate_grouped_native_batch(payloads: tuple[dict[str, Any], ...]) -> dict[s
     if len(batch.get("sequence_plan", ())) != len(payloads):
         raise ValueError("grouped native batch 的 SequencePlan 数量不匹配")
     return batch
+
+
+def _can_preview_next_window(planner, frontier) -> bool:
+    return (
+        getattr(planner, "mode", None) != "fixed_batch_plan_v1"
+        or planner.committed_steps(frontier) < planner.horizon
+    )
+
+
+def _fail_stop_fixed_plan(method):
+    """Keep failed fixed-plan instances out of the native training entry points."""
+
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if getattr(self, "_fixed_plan_training_failed", False):
+            raise RuntimeError(
+                "Fixed batch plan Trainer failed. Restart in a fresh process "
+                "from the last complete same-job checkpoint."
+            )
+        if getattr(getattr(self, "_grouped_planner", None), "mode", None) != "fixed_batch_plan_v1":
+            return method(self, *args, **kwargs)
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException:
+            self._fixed_plan_training_failed = True
+            raise
+
+    return guarded
 
 
 class GroupedLocalMemoryTrainer(ImaginaireTrainer):
@@ -188,6 +217,7 @@ class GroupedLocalMemoryTrainer(ImaginaireTrainer):
         self._grouped_restore_failed = False
         self.callbacks._callbacks.insert(0, GroupedLocalMemoryStateCallback(self))
 
+    @_fail_stop_fixed_plan
     def train(self, model, dataloader_train, dataloader_val) -> None:
         if not hasattr(self, "_grouped_planner"):
             raise RuntimeError("H3-D train 前必须绑定 grouped stream")
@@ -255,6 +285,7 @@ class GroupedLocalMemoryTrainer(ImaginaireTrainer):
         scheduler.step()
         return True
 
+    @_fail_stop_fixed_plan
     def training_step(
         self,
         model_ddp: nn.Module,
@@ -434,7 +465,7 @@ class GroupedLocalMemoryTrainer(ImaginaireTrainer):
                     if grad_accum_iter + 1 < active_ga:
                         # GA1 complete Segment+Native collate overlaps GA0 GPU.
                         prefetcher.schedule(window.plan.members[grad_accum_iter + 1])
-                    else:
+                    elif _can_preview_next_window(self._grouped_planner, window.plan.candidate_frontier):
                         # Read-only speculative next window, still bounded to
                         # one pending member; abort drains without publication.
                         next_plan = self._grouped_planner.plan_window(window.plan.candidate_frontier)
@@ -445,7 +476,11 @@ class GroupedLocalMemoryTrainer(ImaginaireTrainer):
                             stop = self._grouped_spawn_stop_after
                             if stop is not None and iteration >= stop:
                                 raise ValueError("Spawn execution exceeded its fixed final optimizer iteration")
-                            spawn_loader.begin(window.plan, preview_next=stop is None or iteration + 1 < stop)
+                            spawn_loader.begin(
+                                window.plan,
+                                preview_next=(stop is None or iteration + 1 < stop)
+                                and _can_preview_next_window(self._grouped_planner, window.plan.candidate_frontier),
+                            )
                         segments = tuple(spawn_loader.materialize(request) for request in requests)
                 elif prefetcher is None:
                     segments = tuple(self._grouped_producer.produce(request) for request in requests)
