@@ -17,8 +17,16 @@ from urllib.parse import urlsplit
 import requests
 
 from cosmos_framework.evaluation.robocasa_v2.contract import ACTION_CHUNK_SIZE
+from cosmos_framework.inference.robocasa_m3_prediction import (
+    GOALS,
+    PREDICTIONS,
+    capabilities,
+    goal_locator,
+    prediction_identity,
+    prediction_wire,
+)
 from cosmos_framework.inference.robocasa_session_transactions import digest, json_bytes
-from cosmos_framework.inference.robocasa_transaction_client import TransactionPolicyClient
+from cosmos_framework.inference.robocasa_transaction_client import NativeSettlementError, TransactionPolicyClient
 from cosmos_framework.simulation.robocasa.local_memory_client import RoboCasaLocalMemoryClient
 
 
@@ -70,6 +78,12 @@ class PolicyTransport:
         )
         self.lease = self.client.bind_assignment(assignment)
         profile = settings.get("local_evidence_profile", "server_vae")
+        if self.client.agreed_capabilities and (
+            profile != "server_vae"
+            or settings.get("action_chunk_size", ACTION_CHUNK_SIZE) != 16
+            or settings.get("local_ttt_history_k") not in (None, 16)
+        ):
+            raise ValueError("M3 requires fixed server_vae H16/K16")
         if profile not in ("server_vae", "sim_shared_vae"):
             raise ValueError("explicit server_vae/sim_shared_vae evidence profile required")
         if profile == "sim_shared_vae":
@@ -93,6 +107,8 @@ class PolicyTransport:
             self.local = AssignedLocalMemoryClient(self.lease) if self.client.mode == "required" else None
         self._failed, self._ended, self.replan = False, False, 0
         self._run = None
+        self._m3_control = None
+        self._last_prediction = None
         self._last_delivered = -1
         self._stop = threading.Event()
         self._changed = threading.Condition()
@@ -122,6 +138,48 @@ class PolicyTransport:
         finally:
             self._run = None
 
+    def negotiate_m3(self, requested):
+        agreed = self.client.agreed_capabilities
+        return agreed if capabilities(requested) == agreed else frozenset()
+
+    @contextmanager
+    def m3_run(self, control):
+        if (
+            GOALS not in self.client.agreed_capabilities
+            or self._m3_control is not None
+            or not callable(getattr(control, "prediction_identity", None))
+        ):
+            raise ValueError("one trusted W2 run on a negotiated M3 Session required")
+        self._m3_control = control
+        try:
+            yield
+        finally:
+            self._m3_control = None
+
+    def _m3_prediction(self, payload):
+        managed = goal_locator(payload) is not None
+        if (
+            "m3_prediction" in payload
+            or managed != (self._m3_control is not None)
+            or managed != (GOALS in self.client.agreed_capabilities)
+            or (managed and self._run is None)
+        ):
+            raise ValueError("prediction input must come from the currently authorized native run")
+        if not managed or PREDICTIONS not in self.client.agreed_capabilities:
+            return None
+        prediction = prediction_identity(self._m3_control.prediction_identity())
+        prior_generation, prior_key = self._last_prediction or (0, None)
+        if (
+            prediction["prediction_generation"] != prior_generation + 1
+            or prediction["predecessor_key"] != prior_key
+        ):
+            raise ValueError("native delivery cannot re-execute a previously issued prediction")
+        return prediction
+
+    def _prediction_key(self, frontier, prediction):
+        lease_identity = {k: v for k, v in self.lease.items() if k != "capability"}
+        return digest(prediction_wire(self.client.protocol, lease_identity, frontier, prediction))
+
     def read_info(self, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -146,7 +204,10 @@ class PolicyTransport:
             frontier = self.replan
         else:
             frontier = json.get("local_memory", {}).get("consumer_step")
-        if type(frontier) is not int or frontier <= self._last_delivered:
+        prediction = self._m3_prediction(json)
+        if type(frontier) is not int or frontier < self._last_delivered or (
+            frontier == self._last_delivered and prediction is None
+        ):
             self._failed = True
             raise ValueError("native Episode cannot execute a delivered frontier twice")
         deadline = self.episode_deadline if self._run is None else self._run[0]
@@ -156,6 +217,11 @@ class PolicyTransport:
             raise TimeoutError("original Episode deadline exhausted")
         self.client.timeout_s = min(timeout, self.settings["predict_timeout_s"], remaining)
         record = dict(json)
+        if prediction is not None:
+            record["m3_prediction"] = prediction
+        elif self._m3_control is not None and frontier == 0 and record["local_memory"].get("reset") is True:
+            # M3.1 keeps the original request key, with the negotiated lazy F0 boundary.
+            record["local_memory"] = {**record["local_memory"], "reset": False}
         if self.client.mode == "off":
             record["inference"] = {
                 "session_id": self.lease["session_id"],
@@ -181,7 +247,8 @@ class PolicyTransport:
                     "status": "MEDIA_INCOMPLETE",
                     "error": "media reservation/prior diagnostic failed",
                 }
-            remaining = self.episode_deadline - time.monotonic()
+            media_run_cap = self.episode_deadline if self._m3_control is None else deadline
+            remaining = media_run_cap - time.monotonic()
             if remaining <= 0:
                 self._failed = True
                 raise TimeoutError("original Episode deadline exhausted")
@@ -202,8 +269,17 @@ class PolicyTransport:
             else:
                 result = self.client.predict(record)
             self._last_delivered = frontier
+            if prediction is not None:
+                self._last_prediction = (prediction["prediction_generation"], result["request_key"])
             self.replan += 1
             return _Response(result)
+        except NativeSettlementError as error:
+            if error.verified:
+                if prediction is not None and error.value["disposition"] == "aborted":
+                    self._last_prediction = (prediction["prediction_generation"], error.value["request_key"])
+            else:
+                self._failed = True
+            raise
         except BaseException:
             self._failed = True
             raise
@@ -245,10 +321,11 @@ class PolicyTransport:
             self._changed.notify_all()
 
     def _reserve_media(self, payload, frontier):
-        identity = {k: v for k, v in self.lease.items() if k != "capability"}
-        key = digest({"protocol": self.client.protocol, **identity, "frontier": frontier})
+        prediction = payload.get("m3_prediction")
+        key = self._prediction_key(frontier, prediction)
         payload_sha = digest(payload)
-        deadline = min(self.episode_deadline, time.monotonic() + self.media_timeout_s)
+        run_cap = self.episode_deadline if self._m3_control is None else self._run[0]
+        deadline = min(run_cap, time.monotonic() + self.media_timeout_s)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or self._stop.is_set():
@@ -264,6 +341,7 @@ class PolicyTransport:
                         "payload_sha256": payload_sha,
                         "replan": self.replan,
                         "frontier": frontier,
+                        **({"m3_prediction": prediction} if prediction is not None else {}),
                     },
                 )
             except (requests.Timeout, requests.ConnectionError):

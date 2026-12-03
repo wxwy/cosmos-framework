@@ -114,6 +114,33 @@ class RoboCasaLocalMemoryClient:
             "evidence": [dict(row) for row in episode.evidence],
         }
 
+    def m3_payload(self, slot: int = 0, *, frontier: int) -> dict[str, Any]:
+        """Snapshot the exact unconsumed server-VAE H16/K16 tail at physical F."""
+        episode = self._get(slot)
+        F, L = self.frontiers(slot)
+        evidence = episode.evidence
+        if (
+            not self.enabled
+            or type(frontier) is not int
+            or F != frontier
+            or not 0 <= L <= F <= L + 16
+            or (episode.first_request and F != 0)
+            or [row["source_step"] for row in evidence] != list(range(L, F))
+        ):
+            raise ValueError("managed M3.2 needs an exact contiguous Local tail [L,F) with at most 16 rows")
+        payload = self.payload(slot)
+        # A newly registered F0 Session can initialize lazily on the server.
+        # The physical loop never requests a reset for a managed prediction.
+        payload["reset"] = False
+        payload["evidence"] = [{**row, "executed_action": list(row["executed_action"])} for row in evidence]
+        return payload
+
+    def require_m3_commit(self, slot: int = 0, *, frontier: int) -> None:
+        """Check the ledger after the existing owner commit ACK, without clearing it."""
+        episode = self._get(slot)
+        if episode.consumer_step != frontier or episode.evidence or episode.first_request:
+            raise RuntimeError("managed M3.2 prediction lacks the Local commit ACK at F")
+
     def acknowledge(self, slot: int, status: dict[str, Any]) -> None:
         if not self.enabled:
             return

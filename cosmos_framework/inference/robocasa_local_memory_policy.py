@@ -159,7 +159,7 @@ class RoboCasaLocalMemoryPolicyAdapter:
         digest.update(actions.cpu().contiguous().numpy().tobytes())
         return digest.hexdigest()
 
-    def _parse_legacy(self, req: dict[str, Any]) -> tuple[OnlineMemoryRequest, _VisualRecord, int]:
+    def _parse_legacy(self, req: dict[str, Any], *, m3_local_frontier=None) -> tuple[OnlineMemoryRequest, _VisualRecord, int]:
         assert self.memory is not None
         payload = req.get("local_memory")
         if not isinstance(payload, dict):
@@ -183,12 +183,37 @@ class RoboCasaLocalMemoryPolicyAdapter:
         previous = self._visual_records.get(session_id)
         if previous is not None and previous.feature_lease_json is not None:
             raise ValueError("cannot silently replace C Feature profile with legacy server_vae")
+        managed = m3_local_frontier is not None
+        if managed:
+            local = m3_local_frontier
+            if (
+                type(local) is not int
+                or not 0 <= local <= step <= local + 16
+                or reset
+                or self.memory.action_horizon != 16
+                or self.feature_evidence_owner is not None
+                or (previous is None and local != 0)
+                or (previous is not None and (previous.consumer_step != local or previous.episode_id != episode_id))
+                or len(rows) != step - local
+                or any(type(row) is not dict or type(row.get("source_step")) is not int
+                       or row["source_step"] != index for index, row in enumerate(rows, local))
+            ):
+                raise ValueError("managed server_vae requires the exact committed L and real H16/K16 tail")
+            if previous is not None and local == step:
+                if (previous.image_size, previous.preprocess_profile) != (image_size, profile):
+                    raise ValueError("managed Local read changed the committed visual identity")
+                return (
+                    OnlineMemoryRequest(session_id, episode_id, step, (), torch.empty(0, 96),
+                                        torch.empty(0, 15), reuse_committed=True),
+                    previous,
+                    0,
+                )
         if reset or previous is None:
             if step != 0 or rows:
                 raise ValueError("fresh Local-TTT episode must start at consumer_step=0 with no evidence")
             replacement = _VisualRecord(episode_id, 0, image_size, profile)
             return (
-                OnlineMemoryRequest(session_id, episode_id, 0, (), torch.empty(0, 96), torch.empty(0, 15), True),
+                OnlineMemoryRequest(session_id, episode_id, 0, (), torch.empty(0, 96), torch.empty(0, 15), not managed),
                 replacement,
                 0,
             )
@@ -343,7 +368,9 @@ class RoboCasaLocalMemoryPolicyAdapter:
         )
         return request, replacement, 0
 
-    def _parse(self, req, *, lease=None, deadline_ns=None, clock_domain=None):
+    def _parse(self, req, *, lease=None, deadline_ns=None, clock_domain=None, m3_local_frontier=None):
+        if m3_local_frontier is not None:
+            return self._parse_legacy(req, m3_local_frontier=m3_local_frontier)
         payload = req.get("local_memory")
         if self.feature_evidence_owner is not None or (
             type(payload) is dict
@@ -356,7 +383,8 @@ class RoboCasaLocalMemoryPolicyAdapter:
         return self._parse_legacy(req)
 
     def prepare(
-        self, req: dict[str, Any], *, lease=None, deadline_ns=None, clock_domain=None, request_key=None
+        self, req: dict[str, Any], *, lease=None, deadline_ns=None, clock_domain=None, request_key=None,
+        m3_local_frontier=None,
     ) -> _PreparedUpdate | None:
         if self.mode == "off":
             if req.get("local_memory") is not None:
@@ -371,7 +399,8 @@ class RoboCasaLocalMemoryPolicyAdapter:
                 "feature_verify" if self.feature_evidence_owner else "history_payload_prepare", producer="policy"
             ):
                 request, replacement, encoded_steps = self._parse(
-                    req, lease=lease, deadline_ns=deadline_ns, clock_domain=clock_domain
+                    req, lease=lease, deadline_ns=deadline_ns, clock_domain=clock_domain,
+                    m3_local_frontier=m3_local_frontier,
                 )
             if request.session_id in self._visual_pending:
                 raise RuntimeError("Local-TTT visual session already has a pending request")

@@ -16,6 +16,7 @@ import torch
 
 from cosmos_framework.data.generator.action.utils.static_task_text import StaticTaskText
 from cosmos_framework.inference.g2_session_cache import CacheBudget, SessionConditionCache, content_key
+from cosmos_framework.inference.robocasa_m3_prediction import goal_locator, model_context, receipt_ref
 from cosmos_framework.model.generator.mot.g2_contracts import (
     G2_ABI_VERSION,
     EffectiveTextBatch,
@@ -132,7 +133,7 @@ class G2ConditionRuntime:
         self.last_request_sources: tuple[OnlineSpatialSnapshot | None, ...] = ()
 
     @staticmethod
-    def validate_request(request):
+    def validate_request(request, *, allow_goal_locator=False, verified_context=None):
         record = request.get("g2")
         required = {"identity", "static_text"}
         if not isinstance(record, dict) or not required <= set(record) <= required | {"top_variant", "spatial_source"}:
@@ -160,13 +161,29 @@ class G2ConditionRuntime:
             if isinstance(value, str)
         ):
             raise ValueError("bounded condition source/version identities required")
-        task = StaticTaskText(**record["static_text"])
-        if (task.episode_id, task.subtask_id, task.enhanced_instruction) != (
-            identity.episode_id,
-            identity.subtask_id,
-            request.get("prompt"),
+        locator = goal_locator(request)
+        if locator is None:
+            if verified_context is not None:
+                raise ValueError("verified goal context requires its native locator")
+            task = StaticTaskText(**record["static_text"])
+            if (task.episode_id, task.subtask_id, task.enhanced_instruction) != (
+                identity.episode_id, identity.subtask_id, request.get("prompt")
+            ):
+                raise ValueError("static text must belong to this initialized subtask and enhanced instruction")
+        elif verified_context is None:
+            if not allow_goal_locator:
+                raise ValueError("goal locator alone cannot enter Policy preparation")
+        elif (
+            {k: locator[k] for k in ("artifact_id", "sha256")} != verified_context["prediction_context_ref"]
+            or request.get("prompt") != verified_context["effective_instruction"]
+            or identity.task_binding_id != verified_context["stable_goal_binding"]["task_binding_id"]
+            or identity.decision_frame != verified_context["decision_F"]
+            or identity.logical_state_frame != verified_context["available_publication"]["S"]
+            or record.get("top_variant", "with_robot") != verified_context["available_publication"]["top_variant"]
+            or "spatial_source" not in record
+            or record["spatial_source"]["sha256"] != verified_context["available_publication"]["views_ref"]["sha256"]
         ):
-            raise ValueError("static text must belong to this initialized subtask and enhanced instruction")
+            raise ValueError("G2 input differs from the verified native goal or spatial source")
         local = request.get("local_memory", request.get("inference", {}))
         if identity.episode_id != local.get("episode_id"):
             raise ValueError("G2 condition episode differs from the existing Session assignment")
@@ -179,7 +196,7 @@ class G2ConditionRuntime:
             raise ValueError("bounded Session/scene/subtask identities required")
         return identity
 
-    def _bind_task(self, session, identity, prompt, serialized):
+    def _bind_task(self, session, identity, prompt, serialized, *, verified=None):
         if session not in self._tasks and len(self._tasks) >= self.cache.budget.max_sessions:
             raise MemoryError("bounded task bindings exhausted; End/reset existing Session first")
         binding = (
@@ -187,23 +204,28 @@ class G2ConditionRuntime:
             identity.scene_id,
             identity.subtask_id,
             identity.task_binding_id,
-            content_key(prompt, serialized),
+            content_key(prompt, serialized) if verified is None else verified["stable_goal_key"],
         )
         previous = self._tasks.get(session)
         if previous is not None:
             if previous[0] != identity.episode_id or previous[1] != identity.scene_id:
                 raise ValueError("new episode/scene requires existing Session End/reset")
-            if previous[2] == identity.subtask_id and previous != binding:
+            if verified is None and previous[2] == identity.subtask_id and previous != binding:
                 raise ValueError("one static instruction/GT binding per subtask; explicit task switch required")
         self._tasks[session] = binding
 
-    def _snapshot(self, identity, signature, record):
+    def _snapshot(self, identity, signature, record, *, verified=None):
         source = record.get("spatial_source")
-        inputs = {} if source is None else dict(spatial_source=source, static_text=record["static_text"])
+        if verified is not None:
+            inputs = dict(spatial_source=source, verified_context=verified)
+        else:
+            inputs = {} if source is None else dict(spatial_source=source, static_text=record["static_text"])
         result = self.provider.snapshot(identity, signature, **inputs)
         if not isinstance(result, OnlineSpatialSnapshot) or result.identity != identity:
             raise ValueError("provider returned conditions for a different logical rollout state")
-        if result.source != "online_rollout" and not (self.allow_fixtures and result.source == "synthetic_fixture"):
+        if result.source != "online_rollout" and not (
+            verified is None and self.allow_fixtures and result.source == "synthetic_fixture"
+        ):
             raise ValueError("only current-rollout spatial input is permitted; expert playback is unsupported")
         actual = result.signature
         if len(result.mask_content_ids) != len(actual.views) or any(
@@ -262,11 +284,16 @@ class G2ConditionRuntime:
         started = time.perf_counter_ns()
         texts, text_kvs, projected, global_kvs, sources = [], [], [], [], []
         sessions = set()
+        managed_conditions = []
         with ExitStack() as stack:
             for index, (request, serialized, recipe_id) in enumerate(
                 zip(requests, serialized_prompts, recipe_ids, strict=True)
             ):
-                identity = self.validate_request(request)
+                managed = model_context(request)
+                verified = None if managed is None else managed.verified
+                identity = self.validate_request(request, verified_context=verified)
+                if verified is not None and self.profile != "g2_r2":
+                    raise ValueError("native managed goal requires R2")
                 if self.profile == "g2_r1" and "spatial_source" in request["g2"]:
                     raise ValueError("a current View publication requires R2")
                 local = request.get("local_memory", request.get("inference", {}))
@@ -275,7 +302,8 @@ class G2ConditionRuntime:
                     raise ValueError("one condition request per Session in a native batch")
                 sessions.add(session)
                 self._bind_task(
-                    session, identity, request["prompt"], (serialized, recipe_id, request["g2"]["static_text"])
+                    session, identity, request["prompt"], (serialized, recipe_id, request["g2"]["static_text"]),
+                    verified=verified,
                 )
                 lease = stack.enter_context(self.cache.request(session, enabled=self.cache_enabled))
                 text = (
@@ -315,7 +343,7 @@ class G2ConditionRuntime:
                     or base.top_variant != variant
                 ):
                     raise ValueError("Global model hook must supply an empty current-version signature")
-                snapshot = self._snapshot(identity, base, request["g2"])
+                snapshot = self._snapshot(identity, base, request["g2"], verified=verified)
                 sources.append(snapshot)
                 queries_key = content_key(
                     text_key,
@@ -354,6 +382,26 @@ class G2ConditionRuntime:
                 )
                 projected.append(tokens)
                 global_kvs.append(global_kv)
+                if managed is not None:
+                    selection_ref = receipt_ref(self.provider.selection_for(verified["ticket"]["request_key"]))
+                    selection = managed.authority.receipts.get("ProviderSelectionV1", selection_ref)
+                    verified_ref = receipt_ref(selection["verified_context_ref"])
+                    if (
+                        selection["ticket"] != verified["ticket"]
+                        or selection["stable_goal_key"] != verified["stable_goal_key"]
+                        or managed.authority.receipts.get("VerifiedPredictionContextV1", verified_ref) != verified
+                    ):
+                        raise ValueError("native Policy input lacks its verified Provider selection")
+                    managed_conditions.append((managed, {
+                        "verified_context_ref": verified_ref,
+                        "provider_selection_ref": selection_ref,
+                        "stable_goal_key": verified["stable_goal_key"],
+                        "ticket": verified["ticket"],
+                        "effective_text_sha256": content_key(asdict(text)),
+                        "reader_input_ref": receipt_ref(selection["reader_input_ref"]),
+                        "reader_condition_sha256": global_key,
+                        "g2_identity": asdict(identity),
+                    }))
             kwargs = self.hooks.generation_kwargs(
                 text_features=tuple(texts),
                 text_kv=tuple(text_kvs),
@@ -367,6 +415,8 @@ class G2ConditionRuntime:
             sampling = time.perf_counter_ns()
             try:
                 yield kwargs
+                for managed, condition in managed_conditions:
+                    managed.condition = condition
             finally:
                 self._telemetry["backbone_sampling"].append(time.perf_counter_ns() - sampling)
 

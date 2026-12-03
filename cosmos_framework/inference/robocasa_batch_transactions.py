@@ -17,6 +17,12 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 from cosmos_framework.inference.local_memory_state import CachedMemoryResponse
+from cosmos_framework.inference.robocasa_m3_prediction import (
+    PREDICTIONS,
+    policy_context,
+    prediction_identity,
+    prediction_wire,
+)
 from cosmos_framework.inference.robocasa_session_transactions import (
     MAX_BODY,
     MAX_RESPONSE,
@@ -165,7 +171,7 @@ class BatchedSessionTransactions(SessionTransactions):
             )
             return max(0, self.media_spool_max_jobs - len(self._media)), max(0, self.media_spool_max_bytes - used)
 
-    def reserve_media(self, proof, key, payload_sha, replan, frontier):
+    def reserve_media(self, proof, key, payload_sha, replan, frontier, *, m3_prediction=None):
         """Nonblocking control admission; the client waits, never this executor."""
         if (
             type(replan) is not int
@@ -177,10 +183,13 @@ class BatchedSessionTransactions(SessionTransactions):
             or any(c not in "0123456789abcdef" for c in payload_sha)
         ):
             raise ValueError("bounded media reservation identity required")
+        prediction = prediction_identity(m3_prediction) if m3_prediction is not None else None
         with self._lock:
             lease = self._lease(proof)
             self._usable(lease)
-            if key != digest({"protocol": self.protocol, **lease.identity(), "frontier": frontier}):
+            if (PREDICTIONS in self._m3_leases.get(lease.session_id, ())) != (prediction is not None):
+                raise ValueError("media differs from negotiated native M3 capability")
+            if key != digest(prediction_wire(self.protocol, lease.identity(), frontier, prediction)):
                 raise ValueError("media reservation request identity mismatch")
             history = self._acked_media.get(lease.session_id, {})
             acknowledged = history.get(key)
@@ -196,6 +205,8 @@ class BatchedSessionTransactions(SessionTransactions):
                 if job.ticket.lease != lease or job.ticket.payload_sha256 != payload_sha or job.replan != replan:
                     raise ValueError("media reservation identity reused")
                 return self._reply(200, {"reserved": True, "request_key": key, "payload_sha256": payload_sha})
+            if prediction is not None:
+                self._check_m3_successor(self._m3_last.get(lease.session_id), frontier, prediction)
             reserved = sum(j.required and j.ticket.lease == lease for j in self._media.values())
             if len(history) + reserved >= MAX_MEDIA_REPLAY_RECORDS:
                 return self._reply(
@@ -479,9 +490,9 @@ class BatchedSessionTransactions(SessionTransactions):
                             from cosmos_framework.inference.robocasa_feature_trace import use_trace
 
                             with use_trace(t.profile_trace):
-                                t.update = self.adapter.prepare(t.payload)
+                                t.update = self._prepare_local(t)
                         else:
-                            t.update = self.adapter.prepare(t.payload)
+                            t.update = self._prepare_local(t)
                     t.state = "PREPARED"
                 with self._lock:
                     for t in members:
@@ -495,6 +506,7 @@ class BatchedSessionTransactions(SessionTransactions):
                 trace = getattr(members[0], "profile_trace", None) if len(members) == 1 else None
                 with (
                     use_trace(trace),
+                    policy_context(members),
                     trace.span("native_policy_transaction", producer="policy") if trace else nullcontext(),
                 ):
                     output = self.generate_many([t.payload for t in members], [t.update for t in members])
@@ -575,6 +587,7 @@ class BatchedSessionTransactions(SessionTransactions):
                             "frontier": request_frontier(t.payload, self.mode),
                             "action": action,
                             **self._response_local(t.update),
+                            **self._m3_publication_fields(t),
                             "native_batch": {"id": batch_id, "size": len(members), "index": i},
                             "timing": {
                                 **({"feature_prepare_ms": t.feature_prepare_ms} if self.feature_mode else {}),
@@ -673,6 +686,7 @@ class BatchedSessionTransactions(SessionTransactions):
                 if t.lease.slot_id in self._failed:
                     self._failed[t.lease.slot_id]["quiescent"] = True
                 if not committed:
+                    self._settle_m3_abort(t)
                     self._release(t)
             self._complete_end_cleanups()
             self._changed.notify_all()

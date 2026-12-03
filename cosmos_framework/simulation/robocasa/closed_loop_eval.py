@@ -262,6 +262,40 @@ class PolicyEpisodeState:
     replans: int = 0
 
 
+def _m3_grant_for_chunk(grant, rows, request_identity, frontier, stop_frontier):
+    """Bind this queue to the exact W1 grant opened by the owning Actor."""
+    from environment.runtime import M3Grant
+
+    if (
+        type(grant) is not M3Grant
+        or type(grant.grant_generation) is not int
+        or grant.grant_generation <= 0
+        or grant.start_frontier != frontier
+        or grant.request.input_frontier != frontier
+        or (grant.request.request_key, grant.request.payload_sha256) != request_identity
+        or not frontier < grant.stop_frontier == stop_frontier
+        or tuple(row.data for row in grant.predicted) != rows
+    ):
+        raise RuntimeError("managed M3.2 queue does not match its W1 grant")
+    return grant
+
+
+def _m3_resumed_grant(previous, renewed, frontier):
+    """Only a renewed W1 permit can carry the original nonempty suffix."""
+    if (
+        type(renewed) is not type(previous)
+        or renewed.grant_generation <= previous.grant_generation
+        or renewed.start_frontier != frontier
+        or not previous.start_frontier <= frontier < previous.stop_frontier
+        or renewed.scope != previous.scope
+        or renewed.request != previous.request
+        or renewed.predicted != previous.predicted
+        or renewed.stop_frontier != previous.stop_frontier
+    ):
+        raise RuntimeError("managed M3.2 continuation does not own the original W1 suffix")
+    return renewed
+
+
 def run_policy(
     env,
     *,
@@ -309,6 +343,40 @@ def run_policy(
     shared_vae = getattr(local_memory_client, "uses_shared_vae", False) is True
     if control is not None and (initial_observation is None or g2_runtime is None or shared_vae):
         raise ValueError("managed R2 requires an admitted observation, native conditions and server-side Local")
+    # Only the negotiated, W1-entered managed Run can change loop boundaries.
+    managed = getattr(getattr(control, "run", None), "managed", None)
+    m3 = isinstance(managed, dict) and managed.get("w1_entered") is True
+    if m3:
+        settings = getattr(http_client, "settings", {})
+        if (
+            action_horizon != 16
+            or settings.get("local_memory_mode", "required") != "required"
+            or settings.get("local_evidence_profile", "server_vae") != "server_vae"
+            or settings.get("action_chunk_size", 16) != 16
+            or settings.get("local_ttt_history_k") not in (None, 16)
+            or http_client is None
+            or not isinstance(local_memory_client, RoboCasaLocalMemoryClient)
+            or not local_memory_client.enabled
+            or not callable(getattr(control, "m3_boundary", None))
+        ):
+            raise ValueError("managed M3.2 requires the negotiated server-VAE H16/K16 Local path")
+
+    def boundary(stage, frontier):
+        if control.stopping():
+            return "stop"
+        direction = control.m3_boundary(frontier=frontier, stage=stage)
+        if direction not in ("continue", "stop", "resume", "replan"):
+            raise RuntimeError("unknown managed M3.2 boundary direction")
+        if direction == "replan":
+            require_replan_boundary(frontier)
+        elif direction == "resume" and stage != "before_action":
+            raise RuntimeError("managed M3.2 cannot resume an empty or unopened chunk")
+        return direction
+
+    def require_replan_boundary(frontier):
+        if control.run.grant is not None or episode.frontier != frontier:
+            raise RuntimeError("managed M3.2 replan requires a revoked grant at the same physical frontier")
+
     if shared_vae and (action_horizon != 16 or not use_state or not mobile_base or base_encoding != "raw"):
         raise ValueError("shared VAE C requires H16/state15/mobile canonical raw15")
     rollout_error: BaseException | None = None
@@ -440,8 +508,12 @@ def run_policy(
         replans = episode.replans
         streak, queue, success, done_steps = 0, [], False, max_steps
         observe("executing")
-        for step in range(episode.frontier, max_steps):
+        step = episode.frontier
+        queued_grant = None
+        while step < max_steps:
             if not queue:
+                if m3 and boundary("before_prediction", step) == "stop":
+                    return False, step, prompt
                 if control is not None and not control.before_prediction(step, action_horizon, max_steps):
                     return False, step, prompt
                 replan_started_ns = observation_ready_ns if last_step_end_ns is None else last_step_end_ns
@@ -452,7 +524,10 @@ def run_policy(
                     comp = compose_obs(obs) if recorded_composite is None else recorded_composite.copy()
                     state_token = build_state_token(obs) if use_state and g2_runtime is None else None
                 with measured("boundary_history_drain", source_step=step, stratum=stratum):
-                    local_payload = local_memory_client.payload(0) if local_memory_client is not None else None
+                    if m3:
+                        local_payload = local_memory_client.m3_payload(0, frontier=step)
+                    else:
+                        local_payload = local_memory_client.payload(0) if local_memory_client is not None else None
                 decision_prompt, request_options = prompt, {}
                 if g2_runtime is not None:
                     if local_payload["consumer_step"] != step:
@@ -475,24 +550,41 @@ def run_policy(
                     request_options["g2"] = decision["g2"]
                     if control is not None:
                         control.condition(g2_runtime, decision)
+                if m3:
+                    direction = boundary("before_prediction", step)
+                    if direction == "stop":
+                        return False, step, prompt
+                    if direction == "replan":
+                        # Rebuild the prepared condition under the renewed permit.
+                        continue
                 observe("predicting")
                 prediction_t0 = time.monotonic()
                 with measured("policy_http", source_step=step, stratum=stratum):
-                    result = predict(
-                        server_url,
-                        comp,
-                        decision_prompt,
-                        image_size,
-                        timeout,
-                        state=state_token,
-                        local_memory=local_payload,
-                        **({"http_session": http_client} if http_client is not None else {}),
-                        **request_options,
-                    )
+                    try:
+                        result = predict(
+                            server_url,
+                            comp,
+                            decision_prompt,
+                            image_size,
+                            timeout,
+                            state=state_token,
+                            local_memory=local_payload,
+                            **({"http_session": http_client} if http_client is not None else {}),
+                            **request_options,
+                        )
+                    except Exception as error:
+                        if not m3 or getattr(error, "m3_boundary", None) != "replan":
+                            raise
+                        require_replan_boundary(step)
+                        continue
                 if g2_runtime is not None:
                     chunk = np.asarray(result.get("action"), dtype=np.float32)
                     if chunk.shape != (16, 15) or not np.isfinite(chunk).all():
                         raise ValueError("G2 Policy must return a finite H16 raw15 action chunk")
+                if m3:
+                    local_memory_client.require_m3_commit(0, frontier=step)
+                    m3_rows = tuple(tuple(row) for row in result["action"])
+                    m3_identity = (result["request_key"], result["payload_sha256"])
                 if trace is not None:
                     raw_trace = result.get("timing", {}).get("raw_trace")
                     if raw_trace is None:
@@ -549,9 +641,35 @@ def run_policy(
                 replans += 1
                 episode.replans = replans
                 acts = result["action"]
-                queue = acts[:action_horizon] if action_horizon > 0 else list(acts)
-                if control is not None and not control.grant_chunk(result, decision, step, len(queue), max_steps):
-                    return False, step, prompt
+                queue = list(m3_rows) if m3 else (acts[:action_horizon] if action_horizon > 0 else list(acts))
+                if m3:
+                    direction = boundary("grant", step)
+                    if direction == "stop":
+                        return False, step, prompt
+                    if direction == "replan":
+                        queue.clear()
+                        continue
+                    if (
+                        tuple(tuple(row) for row in result["action"]) != m3_rows
+                        or (result["request_key"], result["payload_sha256"]) != m3_identity
+                    ):
+                        raise RuntimeError("delivered M3.2 prediction changed before its W1 grant")
+                if control is not None:
+                    try:
+                        granted = control.grant_chunk(result, decision, step, len(queue), max_steps)
+                    except Exception as error:
+                        if not m3 or getattr(error, "m3_boundary", None) != "replan":
+                            raise
+                        require_replan_boundary(step)
+                        queue.clear()
+                        continue
+                    if not granted:
+                        return False, step, prompt
+                if m3:
+                    queued_grant = _m3_grant_for_chunk(
+                        control.run.grant, m3_rows, m3_identity, step, min(step + action_horizon, max_steps)
+                    )
+                    queue = list(m3_rows[: queued_grant.stop_frontier - step])
                 if trace is not None:
                     trace.record(
                         "first_action" if replans == 1 else "replan",
@@ -562,7 +680,21 @@ def run_policy(
                         definition="boundary_to_executable_action_chunk",
                     )
 
-            a = np.asarray(queue.pop(0))
+            if m3:
+                direction = boundary("before_action", step)
+                if direction == "stop":
+                    return False, step, prompt
+                if direction == "replan":
+                    queue.clear()
+                    queued_grant = None
+                    continue
+                if direction == "resume":
+                    queued_grant = _m3_resumed_grant(queued_grant, control.run.grant, step)
+                if control.run.grant is not queued_grant:
+                    raise RuntimeError("managed M3.2 row lost its captured W1 grant")
+                a = np.asarray(queue[0])
+            else:
+                a = np.asarray(queue.pop(0))
             action_prepare_ns = trace.now_ns() if trace is not None else None
             history_image = local_memory_client is not None and (
                 not shared_vae
@@ -616,8 +748,19 @@ def run_policy(
                 except BaseException as error:
                     if prepared_step is not None:
                         local_memory_client.abort_step(0, prepared_step, error)
+                    if m3 and isinstance(error, Exception) and getattr(error, "m3_boundary", None) == "replan":
+                        # Root only returns this after W1 proved no submission at this row.
+                        require_replan_boundary(step)
+                        queue.clear()
+                        queued_grant = None
+                        continue
                     raise
                 episode.observation, episode.frontier = obs, step + 1
+            if m3:
+                if control.run.grant is not queued_grant:
+                    # The owning Actor can renew on a proven pre-submission race.
+                    queued_grant = _m3_resumed_grant(queued_grant, control.run.grant, step)
+                queue.pop(0)
             if trace is not None:
                 last_step_end_ns = step_completed_ns
                 trace.record(
@@ -697,6 +840,7 @@ def run_policy(
                 if control is not None:
                     control.unexpected_terminal()
                 raise RuntimeError("G2 environment ended before success or the declared horizon")
+            step += 1
 
         return success, done_steps, prompt
     except BaseException as error:

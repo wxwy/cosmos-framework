@@ -36,6 +36,7 @@ class OnlineMemoryRequest:
     reset: bool = False
     stream_t1: bool = False
     history_k: int | None = None
+    reuse_committed: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,7 @@ class OnlineLocalMemory:
             or request.consumer_step < 0
             or type(request.reset) is not bool
             or type(request.stream_t1) is not bool
+            or type(request.reuse_committed) is not bool
         ):
             raise ValueError("invalid consumer_step/reset")
         if request.stream_t1 and self.scan_local_memory is None:
@@ -173,6 +175,28 @@ class OnlineLocalMemory:
                 previous.history_k != history_k or previous.action_horizon != self.action_horizon
             ):
                 raise ValueError("Local history K/H cannot change within a Session")
+            if request.reuse_committed:
+                if (
+                    previous is None
+                    or request.reset
+                    or request.stream_t1
+                    or history_k != ACTION_CHUNK_SIZE
+                    or request.source_steps
+                    or (request.episode_id, request.consumer_step) != (previous.episode_id, previous.consumer_step)
+                    or (request.consumer_step > 0 and (previous.state is None or previous.token is None))
+                ):
+                    raise ValueError("managed Local read requires the exact committed H16/K16 snapshot")
+                telemetry = {
+                    "adapted_steps": 0.0,
+                    "inner_loss_mean": 0.0,
+                    "fast_state_norm": self._state_norm(previous.state),
+                    "fast_update_norm": 0.0,
+                    "committed_read_only": True,
+                }
+                update = OnlineMemoryUpdate(self, request.session_id, previous, previous, False, telemetry)
+                self._pending[request.session_id] = update
+                return update
+
             if previous is not None and previous.fingerprint == fingerprint:
                 telemetry = {
                     "adapted_steps": 0.0,

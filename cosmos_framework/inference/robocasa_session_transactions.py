@@ -23,8 +23,19 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cosmos_framework.inference.local_memory_state import CachedMemoryResponse
+from cosmos_framework.inference.robocasa_m3_prediction import (
+    GOALS,
+    PREDICTIONS,
+    ModelContext,
+    capabilities,
+    goal_locator,
+    policy_context,
+    prediction_identity,
+    prediction_wire,
+)
 
 PROTOCOL = "robocasa.session-transactions.b1.v1"
+MAX_M3_RECEIPTS = 8192
 NO_TTT_PROTOCOL = "robocasa.session-transactions.no-ttt.v1"
 MAX_BODY = 32 * 1024**2
 MAX_RESPONSE = 1024**2
@@ -182,6 +193,16 @@ class _Ticket:
     cancelled: bool = False
     quiescent: bool = False
     update: Any = None
+    m3_budget: bytes | None = None
+    m3_prediction: dict | None = None
+    m3_context: ModelContext | None = None
+    m3_frontier: int = 0
+    m3_local_before: int = 0
+    m3_publication: dict | None = None
+    m3_local_entered: bool = False
+    m3_commit_entered: bool = False
+    m3_settlement: str | None = None
+    m3_failure: Reply | None = None
 
 
 class SessionTransactions:
@@ -236,7 +257,157 @@ class SessionTransactions:
         self._busy = False
         self._quarantined = False
         self._stopping = False
+        self.m3_capabilities = frozenset()
+        self._m3_authority = None
+        self._m3_verify_text = None
+        self._m3_leases = {}
+        self._m3_last = {}
+        self._m3_rejected = {}
+        self._m3_receipts = {}
         self.http_slots = threading.BoundedSemaphore(len(self.slot_ids) + 1)
+
+    def enable_m3(self, supported=(GOALS, PREDICTIONS)):
+        """Owner provisioning before registration, when the native lease does not exist yet."""
+        selected = capabilities(supported)
+        with self._lock:
+            if (
+                not selected
+                or self._leases
+                or any(self._generations.values())
+                or self.m3_capabilities
+                or self.mode != "required"
+                or getattr(self.adapter, "feature_evidence_owner", None) is not None
+                or self.adapter.memory.action_horizon != 16
+                or getattr(self.conditions, "profile", None) != "g2_r2"
+            ):
+                raise ValueError("M3 requires pre-registration R2 server_vae H16/K16 configuration")
+            self.m3_capabilities = selected
+        return selected
+
+    def install_m3(self, authority, proof, *, verify_text):
+        """Bind the deployment's trusted Root owner to the actual negotiated lease."""
+        with self._lock:
+            lease = self._lease(proof)
+            self._usable(lease)
+            origin = authority.origin
+            if (
+                not self._m3_leases.get(lease.session_id)
+                or self._m3_authority is not None
+                or authority.domain != self.clock_domain
+                or origin["lease_identity_sha256"] != digest(lease.identity())
+                or origin["policy_session_id"] != lease.session_id
+                or origin["server_epoch"] != lease.server_epoch
+                or origin["native_episode_id"] != lease.episode_id
+                or not callable(authority.dispatch_ref)
+                or not callable(verify_text)
+            ):
+                raise ValueError("M3 authority differs from the negotiated native Episode")
+            provider = self.conditions.provider
+            if not callable(getattr(provider, "selection_for", None)):
+                raise ValueError("M3 requires real Provider selection readback")
+            provider.install_m3(authority)
+            self._m3_authority = authority
+            self._m3_verify_text = verify_text
+
+    def _native_ticket(self, ticket):
+        return {
+            "lease_identity_sha256": digest(ticket.lease.identity()),
+            "policy_session_id": ticket.lease.session_id,
+            "server_epoch": ticket.lease.server_epoch,
+            "F": ticket.m3_frontier,
+            "request_key": ticket.key,
+            "payload_sha256": ticket.payload_sha256,
+            "deadline": {"clock_id": self.clock_domain, "monotonic_ns": str(int(ticket.deadline * 10**9))},
+        }
+
+    def read_m3_proof(self, kind, lookup):
+        """Trusted owner readback. There is no client endpoint for this store."""
+        with self._lock:
+            if kind == "NativeTicketBindingV1" and type(lookup) is dict:
+                ticket = self._tickets.get(lookup.get("request_key"))
+                if ticket is None or ticket.m3_budget is None or self.clock() >= ticket.deadline:
+                    return None
+                body = self._native_ticket(ticket)
+                fields = ("lease_identity_sha256", "policy_session_id", "request_key", "payload_sha256")
+                return body if lookup == {k: body[k] for k in fields} else None
+            if type(lookup) is not dict or set(lookup) != {"artifact_id", "sha256"}:
+                return None
+            receipt = self._m3_receipts.get(lookup["artifact_id"])
+            if receipt is None or receipt[0] != kind or hashlib.sha256(receipt[1]).hexdigest() != lookup["sha256"]:
+                return None
+            return strict_json(receipt[1])
+
+    def _m3_ref(self, kind, body):
+        raw = json_bytes(body)
+        pin = hashlib.sha256(raw).hexdigest()
+        return {"artifact_id": f"native/{self.server_epoch}/{kind}/{pin}", "sha256": pin}, (kind, raw)
+
+    def _resolve_m3(self, ticket, locator):
+        from policy_runtime.m3 import resolve_goal_context
+
+        authority = self._m3_authority
+        native = self._native_ticket(ticket)
+        dispatch = authority.dispatch_ref(ticket.key, ticket.payload_sha256)
+        verified = resolve_goal_context(
+            locator, native_ticket=native, g2_identity=ticket.payload["g2"]["identity"],
+            admitted_dispatch=dispatch, authority=authority,
+        )
+        prediction = ticket.m3_prediction
+        if prediction is not None and (
+            prediction["run_id"] != verified["scope"]["run_id"]
+            or prediction["revision"] != verified["scope"]["revision"]
+            or prediction["permit_generation"] != verified["permit_generation"]
+            or prediction["activation_id"] != verified["stable_goal_binding"]["activation_id"]
+        ):
+            raise ValueError("prediction generation belongs to a foreign active goal")
+        identity = self.conditions.validate_request(ticket.payload, verified_context=verified)
+        text = self._m3_verify_text(verified, authority, identity)
+        return ModelContext(verified, authority, ticket.m3_local_before, text)
+
+    def _prepare_local(self, ticket):
+        if ticket.m3_context is None:
+            return self.adapter.prepare(ticket.payload)
+        # Recheck the same actual Ticket on the executor before any Local work.
+        current = self._resolve_m3(ticket, goal_locator(ticket.payload))
+        if current.verified != ticket.m3_context.verified or current.task_text != ticket.m3_context.task_text:
+            raise ValueError("native verified goal changed before Local preparation")
+        with self._lock:
+            self._fence(ticket)
+            ticket.m3_local_entered = True
+        return self.adapter.prepare(ticket.payload, m3_local_frontier=ticket.m3_local_before)
+
+    def _m3_failure_reply(self, ticket, *, admitted):
+        if len(self._m3_receipts) >= MAX_M3_RECEIPTS:
+            return None
+        disposition = "aborted" if admitted else "rejected"
+        proof = {
+            "request_key": ticket.key,
+            "payload_sha256": ticket.payload_sha256,
+            "L": ticket.m3_local_before,
+            "quiescent": True,
+            "admitted": admitted,
+            "disposition": disposition,
+        }
+        ref, row = self._m3_ref("NativeSettlement", proof)
+        self._m3_receipts[ref["artifact_id"]] = row
+        return self._reply(409, {**proof, "state": disposition.upper(), "settlement_ref": ref})
+
+    def _settle_m3_abort(self, ticket):
+        # A failed history encode/scan or attempted publication is unresolved.
+        # A side-effect-free read/lazy attempt may settle after real quiescence.
+        if (
+            ticket.m3_budget is None
+            or ticket.lease.slot_id in self._closing
+            or self.clock() >= ticket.deadline
+            or ticket.m3_commit_entered
+            or (ticket.m3_local_entered and ticket.m3_local_before != ticket.m3_frontier)
+        ):
+            return
+        reply = self._m3_failure_reply(ticket, admitted=True)
+        if reply is not None:
+            ticket.m3_failure = reply
+            ticket.m3_settlement = "aborted"
+            self._failed.pop(ticket.lease.slot_id, None)
 
     def _reply(self, status, value):
         return Reply(status, json_bytes(value))
@@ -280,12 +451,18 @@ class SessionTransactions:
                 "local_memory_mode": self.mode,
                 "profile": self.protocol,
                 "capacity_profile": self.capacity_profile,
+                **({"capabilities": sorted(self._m3_leases[lease.session_id])}
+                   if self._m3_leases.get(lease.session_id) else {}),
             },
         )
 
     def register(self, record: dict, owner_token: str) -> Reply:
         if not secrets.compare_digest(owner_token, self.owner_token):
             raise ValueError("registration requires coordinator capability")
+        if "capabilities" in record and type(record["capabilities"]) is not list:
+            raise ValueError("registration capabilities must be a wire array")
+        agreed = capabilities(record.get("capabilities", ()))
+        record = {k: v for k, v in record.items() if k != "capabilities"}
         if set(record) != {
             "run_lease",
             "manifest_digest",
@@ -307,12 +484,16 @@ class SessionTransactions:
         identifier(record["attempt_id"])
         with self._lock:
             self._healthy()
+            if not agreed <= self.m3_capabilities:
+                raise ValueError("native registration capability not available")
             current = self._leases.get(slot)
             if current is not None:
                 expected = {key: getattr(current, key) for key in record}
-                if record == expected:
+                if record == expected and agreed == self._m3_leases.get(current.session_id, frozenset()):
                     return self._registration_reply(current)
                 raise ValueError("previous physical Slot assignment has not received End ACK")
+            if agreed and (self._m3_leases or self._m3_authority is not None):
+                raise ValueError("Provider already belongs to a managed native Episode")
             if record["generation"] <= self._generations[slot]:
                 raise ValueError("stale Slot generation")
             unique = f"{self.server_epoch}:{slot}:{record['generation']}:{uuid.uuid4().hex}"
@@ -325,6 +506,8 @@ class SessionTransactions:
             )
             self._generations[slot] = lease.generation
             self._leases[slot] = lease
+            if agreed:
+                self._m3_leases[lease.session_id] = agreed
             self._failed.pop(slot, None)
             return self._registration_reply(lease)
 
@@ -381,50 +564,190 @@ class SessionTransactions:
             lease = self._lease(proof)
             if (local.get("session_id"), local.get("episode_id")) != (lease.session_id, lease.episode_id):
                 raise ValueError("Local evidence belongs to another assignment")
-            key = digest({"protocol": self.protocol, **lease.identity(), "frontier": frontier})
-            previous = self._responses.get(lease.session_id)
-            cached = previous.response if previous else None
-            if cached is not None and cached.request_key == key and cached.payload_sha256 != payload_sha:
-                raise ValueError("request identity reused with changed payload")
-            ticket = self._tickets.get(key)
-            if ticket is not None:
-                if ticket.lease != lease or ticket.payload_sha256 != payload_sha:
-                    raise ValueError("inflight request identity reused with changed payload")
-                return self._result(lease, key, payload_sha)
-            self._usable(lease)
-            if cached is not None and cached.request_key == key:
-                return Reply(200, cached.body)  # Post-ACK replay never creates a new Ticket.
-            if previous is not None and frontier <= previous.frontier:
-                raise ValueError("stale or evicted evidence frontier")
-            if previous is None:
-                if frontier != 0 or (self.mode == "required" and local["evidence"]):
-                    raise ValueError("fresh Episode must start at frontier0 without evidence")
-            elif frontier - previous.frontier != (len(local["evidence"]) if self.mode == "required" else 1):
-                raise ValueError("bounded contiguous completed evidence required")
-            if any(item.lease.slot_id == lease.slot_id for item in self._tickets.values()):
-                raise ValueError("one queued/inflight/undelivered request per physical Slot")
-            if sum(item.size for item in self._tickets.values()) + len(raw) > self.max_bytes:
-                raise RuntimeError("bounded encoded-request capacity exhausted")
-            # Include body validation/serialization/lock wait in the SAME original budget.
-            original_deadline(budget, self.clock_domain, self.clock(), self.timeout_s)
-            ticket = _Ticket(key, payload_sha, lease, payload, len(raw), deadline, self.clock())
-            self._tickets[key] = ticket
-            try:
-                self._schedule(ticket)
-            except BaseException:
-                del self._tickets[key]
-                raise
-            return self._pending(ticket)
+            selected = self._m3_leases.get(lease.session_id, frozenset())
+            locator = goal_locator(payload)
+            prediction = prediction_identity(payload["m3_prediction"]) if "m3_prediction" in payload else None
+            if bool(selected) != (locator is not None) or (PREDICTIONS in selected) != (prediction is not None):
+                raise ValueError("request differs from negotiated native M3 capability")
+            if locator is not None:
+                ticket, replay = self._reserve_m3_ticket(
+                    lease, payload, raw, payload_sha, budget, deadline, frontier, prediction
+                )
+            else:
+                return self._submit_v1(lease, payload, raw, payload_sha, budget, deadline, frontier, local)
+        if replay is not None:
+            return replay
+        return self._admit_m3_ticket(ticket, locator)
+
+    def _submit_v1(self, lease, payload, raw, payload_sha, budget, deadline, frontier, local):
+        key = digest({"protocol": self.protocol, **lease.identity(), "frontier": frontier})
+        previous = self._responses.get(lease.session_id)
+        cached = previous.response if previous else None
+        if cached is not None and cached.request_key == key and cached.payload_sha256 != payload_sha:
+            raise ValueError("request identity reused with changed payload")
+        ticket = self._tickets.get(key)
+        if ticket is not None:
+            if ticket.lease != lease or ticket.payload_sha256 != payload_sha:
+                raise ValueError("inflight request identity reused with changed payload")
+            return self._result(lease, key, payload_sha)
+        self._usable(lease)
+        if cached is not None and cached.request_key == key:
+            return Reply(200, cached.body)  # Post-ACK replay never creates a new Ticket.
+        if previous is not None and frontier <= previous.frontier:
+            raise ValueError("stale or evicted evidence frontier")
+        if previous is None:
+            if frontier != 0 or (self.mode == "required" and local["evidence"]):
+                raise ValueError("fresh Episode must start at frontier0 without evidence")
+        elif frontier - previous.frontier != (len(local["evidence"]) if self.mode == "required" else 1):
+            raise ValueError("bounded contiguous completed evidence required")
+        if any(item.lease.slot_id == lease.slot_id for item in self._tickets.values()):
+            raise ValueError("one queued/inflight/undelivered request per physical Slot")
+        if sum(item.size for item in self._tickets.values()) + len(raw) > self.max_bytes:
+            raise RuntimeError("bounded encoded-request capacity exhausted")
+        # Include body validation/serialization/lock wait in the SAME original budget.
+        original_deadline(budget, self.clock_domain, self.clock(), self.timeout_s)
+        ticket = _Ticket(key, payload_sha, lease, payload, len(raw), deadline, self.clock())
+        self._tickets[key] = ticket
+        try:
+            self._schedule(ticket)
+        except BaseException:
+            del self._tickets[key]
+            raise
+        return self._pending(ticket)
+
+    @staticmethod
+    def _check_m3_successor(last, frontier, prediction):
+        if last is not None and last.m3_settlement not in ("acknowledged", "aborted"):
+            raise ValueError("previous native generation is not proven settled")
+        if prediction is None:
+            return
+        if (
+            prediction["prediction_generation"]
+            != (1 if last is None else last.m3_prediction["prediction_generation"] + 1)
+            or prediction["predecessor_key"] != (None if last is None else last.key)
+            or (last is not None and frontier < last.m3_frontier)
+        ):
+            raise ValueError("invalid native M3 generation, predecessor or frontier")
+
+    def _reserve_m3_ticket(self, lease, payload, raw, payload_sha, budget, deadline, frontier, prediction):
+        session = lease.session_id
+        if self._m3_authority is None:
+            raise ValueError("managed native lease has no installed Root authority")
+        key = digest(prediction_wire(self.protocol, lease.identity(), frontier, prediction))
+        frozen_budget = json_bytes(budget)
+        last = self._m3_last.get(session)
+        existing = self._tickets.get(key)
+        if existing is None and last is not None and last.key == key:
+            existing = last
+        rejected = self._m3_rejected.get(session)
+        if existing is None and rejected is not None and rejected.key == key:
+            existing = rejected
+        if existing is not None:
+            if existing.lease != lease or existing.payload_sha256 != payload_sha or existing.m3_budget != frozen_budget:
+                raise ValueError("M3 retry changed payload or original budget")
+            return None, self._result(lease, key, payload_sha)
+        self._usable(lease)
+        self._check_m3_successor(last, frontier, prediction)
+        previous = self._responses.get(session)
+        L = previous.frontier if previous is not None else 0
+        if prediction is None and previous is not None and frontier <= L:
+            raise ValueError("M3.1 retains the native v1 frontier rule")
+        rows = payload["local_memory"]["evidence"]
+        if (
+            (last is None and frontier != 0)
+            or (last is not None and frontier < last.m3_frontier)
+            or not 0 <= L <= frontier <= L + 16
+            or payload["local_memory"].get("reset") is not False
+            or len(rows) != frontier - L
+            or any(type(row) is not dict or type(row.get("source_step")) is not int or row["source_step"] != i
+                   for i, row in enumerate(rows, L))
+        ):
+            raise ValueError("M3 requires real contiguous Local history [L,F) without a reset")
+        if any(t.lease.slot_id == lease.slot_id for t in self._tickets.values()):
+            raise ValueError("one queued/inflight/undelivered M3 Ticket per physical Slot")
+        if sum(t.size for t in self._tickets.values()) + len(raw) > self.max_bytes:
+            raise RuntimeError("bounded encoded-request capacity exhausted")
+        if len(self._m3_receipts) > MAX_M3_RECEIPTS - 2:
+            raise RuntimeError("bounded native M3 receipt capacity exhausted")
+        ticket = _Ticket(
+            key, payload_sha, lease, payload, len(raw), deadline, self.clock(),
+            state="ADMITTING", m3_budget=frozen_budget, m3_prediction=prediction,
+            m3_frontier=frontier, m3_local_before=L,
+        )
+        self._tickets[ticket.key] = ticket
+        return ticket, None
+
+    def _admit_m3_ticket(self, ticket, locator):
+        try:
+            context = self._resolve_m3(ticket, locator)
+            with self._lock:
+                self._fence(ticket)
+                ticket.m3_context = context
+                ticket.state = "QUEUED"
+                reply = self._pending(ticket)
+                session = ticket.lease.session_id
+                previous = self._m3_last.get(session)
+                self._m3_last[session] = ticket
+                try:
+                    self._schedule(ticket)
+                except BaseException:
+                    if previous is None:
+                        self._m3_last.pop(session)
+                    else:
+                        self._m3_last[session] = previous
+                    raise
+            return reply
+        except BaseException as error:
+            with self._lock:
+                ticket.quiescent = True
+                ticket.state = "ABORTED"
+                self._release(ticket)
+                reply = None
+                if isinstance(error, Exception) and not ticket.cancelled and self.clock() < ticket.deadline:
+                    reply = self._m3_failure_reply(ticket, admitted=False)
+                    ticket.m3_failure = reply
+                    self._m3_rejected[ticket.lease.session_id] = ticket
+                elif ticket.lease.slot_id not in self._closing:
+                    self._failed[ticket.lease.slot_id] = {
+                        "request_key": ticket.key, "payload_sha256": ticket.payload_sha256,
+                        "state": "ABORTED", "quiescent": True,
+                    }
+                self._complete_end_cleanups()
+            if reply is not None:
+                return reply
+            raise
+
+    def _m3_publication_fields(self, ticket):
+        context = ticket.m3_context
+        if context is None:
+            return {}
+        if context.condition is None or context.publication is None:
+            raise ValueError("native model did not produce verified goal consumption evidence")
+        cond_ref, cond_record = self._m3_ref("ActualPolicyConditionV1", context.condition)
+        pub_ref, pub_record = self._m3_ref(
+            "ModelPublicationV1", {**context.publication, "actual_condition_ref": cond_ref}
+        )
+        ticket.m3_publication = {cond_ref["artifact_id"]: cond_record, pub_ref["artifact_id"]: pub_record}
+        return {
+            "model_publication_ref": pub_ref,
+            **({"m3_prediction": ticket.m3_prediction} if ticket.m3_prediction is not None else {}),
+        }
 
     def _payload_keys_valid(self, payload):
         state_key = "local_memory" if self.mode == "required" else "inference"
         expected = {"image", "prompt", "domain_name", "image_size", "state", state_key}
         if self.conditions is not None:
             expected.add("g2")
+        managed = goal_locator(payload) is not None
+        if "m3_prediction" in payload and managed:
+            expected.add("m3_prediction")
         if set(payload) != expected:
             return False
         if self.conditions is not None:
-            self.conditions.validate_request(payload)
+            if managed:
+                self.conditions.validate_request(payload, allow_goal_locator=True)
+            else:
+                self.conditions.validate_request(payload)
         return True
 
     def _commit_responses(self, members, caches, *, batch=False):
@@ -435,12 +758,23 @@ class SessionTransactions:
             replacement[ticket.lease.session_id] = _CommittedResponse(
                 request_frontier(ticket.payload, self.mode), cached
             )
+        proofs = self._m3_receipts
+        publications = [t for t in members if t.m3_publication is not None]
+        if publications:
+            proofs = dict(proofs)
+            for ticket in publications:
+                proofs.update(ticket.m3_publication)
+            if len(proofs) > MAX_M3_RECEIPTS:
+                raise RuntimeError("bounded native M3 receipt capacity exhausted")
+            for ticket in publications:
+                ticket.m3_commit_entered = True
         if self.mode == "required":
             if batch:
                 self.adapter.commit_many(tuple((t.update, c) for t, c in zip(members, caches, strict=True)))
             else:
                 self.adapter.commit(members[0].update, caches[0])
         self._responses = replacement
+        self._m3_receipts = proofs
 
     def _reset_session(self, session_id):
         if self.conditions is not None:
@@ -448,6 +782,9 @@ class SessionTransactions:
         if self.mode == "required":
             self.adapter.reset(session_id)
         self._responses.pop(session_id, None)
+        self._m3_leases.pop(session_id, None)
+        self._m3_last.pop(session_id, None)
+        self._m3_rejected.pop(session_id, None)
 
     def _response_local(self, update):
         return {"local_memory": self.adapter.status(update)} if self.mode == "required" else {}
@@ -467,13 +804,28 @@ class SessionTransactions:
         )
 
     def _result(self, lease, key, payload_sha):
+        ticket = self._tickets.get(key)
         failure = self._failed.get(lease.slot_id)
         if failure is not None and failure["request_key"] == key:
             if failure["payload_sha256"] != payload_sha:
                 raise ValueError("failed request payload mismatch")
+            if (
+                ticket is not None and ticket.m3_budget is not None
+                and not ticket.quiescent and not self._quarantined
+                and lease.slot_id not in self._closing
+            ):
+                self._expire(ticket)
+                return self._pending(ticket)
             return self._reply(409, failure)
         self._usable(lease)
-        ticket = self._tickets.get(key)
+        if lease.session_id in self._m3_leases:
+            latest = self._m3_last.get(lease.session_id)
+            rejected = self._m3_rejected.get(lease.session_id)
+            managed = next((t for t in (ticket, latest, rejected) if t is not None and t.key == key), None)
+            if managed is None or managed.payload_sha256 != payload_sha or self.clock() >= managed.deadline:
+                raise ValueError("M3 outcome differs from current generation, original payload or deadline")
+            if managed.m3_failure is not None:
+                return managed.m3_failure
         if ticket is not None:
             if ticket.lease != lease or ticket.payload_sha256 != payload_sha:
                 raise ValueError("wrong inference Ticket binding")
@@ -501,6 +853,8 @@ class SessionTransactions:
             ticket = self._tickets.get(key)
             if ticket is not None:
                 self._release(ticket)
+                if ticket.m3_budget is not None:
+                    ticket.m3_settlement = "acknowledged"
             return self._reply(200, {"acknowledged": True, "request_key": key})
 
     def end(self, proof):
@@ -571,12 +925,13 @@ class SessionTransactions:
                 if self.conditions is not None:
                     self.conditions.record_queue(self.clock() - ticket.enqueued_at)
                 if self.mode == "required":
-                    ticket.update = self.adapter.prepare(ticket.payload)
+                    ticket.update = self._prepare_local(ticket)
                 with self._lock:
                     ticket.state = "PREPARED"
                     self._fence(ticket)
                     ticket.state = "GENERATING"
-                action = self.generate(ticket.payload, ticket.update)
+                with policy_context((ticket,)):
+                    action = self.generate(ticket.payload, ticket.update)
                 if (
                     not isinstance(action, list)
                     or len(action) != 16
@@ -594,6 +949,7 @@ class SessionTransactions:
                         "frontier": request_frontier(ticket.payload, self.mode),
                         "action": action,
                         **self._response_local(ticket.update),
+                        **self._m3_publication_fields(ticket),
                         "native_batch": {"size": 1, "index": 0},
                         "media": {"status": "disabled"},
                     }
@@ -649,6 +1005,7 @@ class SessionTransactions:
             self._busy = False
             ticket.update = None
             if not committed:
+                self._settle_m3_abort(ticket)
                 self._release(ticket)
             self._complete_end_cleanups()
             self._changed.notify_all()

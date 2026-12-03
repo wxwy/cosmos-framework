@@ -48,6 +48,7 @@ init_script()
 import base64
 import binascii
 import datetime
+import hashlib
 import io
 import json
 import threading
@@ -92,6 +93,7 @@ from cosmos_framework.inference.robocasa_batch_transactions import (
 )
 from cosmos_framework.inference.robocasa_composite_visual import prepare_robocasa_composite_frame
 from cosmos_framework.inference.robocasa_local_memory_policy import RoboCasaLocalMemoryPolicyAdapter
+from cosmos_framework.inference.robocasa_m3_prediction import GOALS, PREDICTIONS, VerifiedGoalText, model_context
 from cosmos_framework.inference.robocasa_session_transactions import (
     MAX_BODY,
     Reply,
@@ -880,11 +882,13 @@ def transaction_dispatch(service, method, path, record=None, headers=None) -> Re
     if (
         method == "POST"
         and path == "/v2/media/reserve"
-        and set(record) == {"lease", "request_key", "payload_sha256", "replan", "frontier"}
+        and set(record) - {"m3_prediction"} == {"lease", "request_key", "payload_sha256", "replan", "frontier"}
+        and ("m3_prediction" not in record or isinstance(record["m3_prediction"], dict))
         and hasattr(actor, "reserve_media")
     ):
         return actor.reserve_media(
-            record["lease"], record["request_key"], record["payload_sha256"], record["replan"], record["frontier"]
+            record["lease"], record["request_key"], record["payload_sha256"], record["replan"], record["frontier"],
+            **({"m3_prediction": record["m3_prediction"]} if "m3_prediction" in record else {}),
         )
     if (
         method == "POST"
@@ -1349,13 +1353,28 @@ class ActionModelService:
             return False
         return request_id == 1 or (request_id % n == 0)
 
+    def enable_m3(self, supported=(GOALS, PREDICTIONS)):
+        """Private deployment entry before registering the negotiated native Episode."""
+        if self.transactions is None or self.g2_native_authority is None:
+            raise ValueError("M3 requires the frozen native G2 Policy")
+        return self.transactions.enable_m3(supported)
+
+    def install_m3(self, authority, lease):
+        """Install the Root-owned readback after the actual Session registration."""
+        if self.transactions is None:
+            raise ValueError("M3 requires native transactions")
+        self.transactions.install_m3(authority, lease, verify_text=self._verify_m3_goal_text)
+
     def get_info(self) -> dict[str, Any]:
         """Return model / server info for the /info endpoint.
 
         Includes all runtime-relevant config so clients can record reproducible
         params.json without needing to know CLI flags.
         """
+        actor = getattr(self, "transactions", None)
+        agreed = getattr(actor, "m3_capabilities", ())
         return {
+            **({"capabilities": sorted(agreed)} if agreed else {}),
             **(
                 {"local_feature": self.local_feature_info}
                 if getattr(self, "local_feature_info", None) is not None
@@ -1459,6 +1478,32 @@ class ActionModelService:
         ) as kwargs:
             yield kwargs
 
+    def _verify_m3_goal_text(self, verified, owner, identity):
+        native = self.g2_native_authority
+        if native is None:
+            raise ValueError("verified goal requires the frozen native text recipe")
+        stable = verified["stable_goal_binding"]
+        activation = owner.receipts.get("GoalContextActivationV1", verified["activation_ref"])
+        effective = owner.receipts.get("EffectiveGoalText", stable["effective_text_ref"])
+        goal_recipe = owner.receipts.get("GoalTextRecipe", stable["text_recipe_ref"])
+        if (
+            effective["schema"] != "g2_goal_language_record_v1"
+            or effective["augmented_instruction"] != verified["effective_instruction"]
+            or hashlib.sha256(effective["original_instruction"].encode()).hexdigest()
+            != stable["original_instruction_sha256"]
+            or effective["recipe"] != goal_recipe
+            or effective["spatial_frame"] != activation["available_publication"]["S"]
+        ):
+            raise ValueError("verified goal text, original source frame or recipe has changed")
+        native.validate_sample(
+            identity, template_identity=goal_recipe["recipe_id"], frames=self.cfg.action_chunk_size + 1,
+            fps=self.cfg.fps, height=native.text_recipe.height, width=native.text_recipe.width,
+        )
+        return VerifiedGoalText(
+            effective["augmented_instruction"], "goal_spatial_context",
+            stable["effective_text_ref"]["sha256"], goal_recipe["recipe_id"],
+        )
+
     def _build_g2_prompt(self, req, *, height, width):
         from cosmos_framework.data.generator.action.utils.static_task_text import (
             StaticTaskText,
@@ -1468,10 +1513,12 @@ class ActionModelService:
         )
 
         runtime = self.g2_conditions
-        identity = runtime.validate_request(req)
+        managed = model_context(req)
+        verified = None if managed is None else managed.verified
+        identity = runtime.validate_request(req, verified_context=verified)
         started = time.perf_counter_ns()
-        task = StaticTaskText(**req["g2"]["static_text"])
         authority = getattr(self, "g2_native_authority", None)
+        task = StaticTaskText(**req["g2"]["static_text"]) if managed is None else managed.task_text
         if authority is not None:
             recipe = authority.text_recipe
             authority.validate_sample(
@@ -1637,6 +1684,42 @@ class ActionModelService:
             "sequence_plan": [prep["sequence_plan"]],
         }
 
+    @staticmethod
+    def _record_m3_model_publication(req, update):
+        managed = model_context(req)
+        if managed is None:
+            return
+        verified, condition = managed.verified, managed.condition
+        ticket = verified["ticket"]
+        before, F = managed.local_before, ticket["F"]
+        steps = list(range(before, F))
+        if (
+            condition is None
+            or update is None
+            or (update.memory.previous.consumer_step if update.memory.previous is not None else 0) != before
+            or update.memory.replacement.consumer_step != F
+            or update.memory.replay
+            or update.encoded_steps != len(steps)
+            or update.memory.telemetry["adapted_steps"] != len(steps)
+            or (steps and list(update.visual_replacement.last_source_steps) != steps)
+        ):
+            raise ValueError("actual Policy Local update differs from the authorized contiguous history")
+        managed.publication = {
+            "origin_ref": verified["origin_ref"],
+            "request_key": ticket["request_key"],
+            "payload_sha256": ticket["payload_sha256"],
+            "F": F,
+            "L_before": before,
+            "L_after": update.memory.replacement.consumer_step,
+            "history_source_steps": steps,
+            "encoded_steps": update.encoded_steps,
+            "reset": False,
+            "request_context_ref": verified["prediction_context_ref"],
+            "stable_goal_key": verified["stable_goal_key"],
+            "verified_context_ref": condition["verified_context_ref"],
+            "provider_selection_ref": condition["provider_selection_ref"],
+        }
+
     def _transaction_action(self, req, update):
         prep = self._prep_policy_item(req)
         local_kwargs = self._transaction_prefixes([update], batch=False)
@@ -1655,7 +1738,9 @@ class ActionModelService:
         action = self._denormalize_action(samples["action"][0].float().squeeze(0))
         if prep["state_token"] is not None:
             action = action[1:]
-        return action.detach().cpu().tolist()
+        result = action.detach().cpu().tolist()
+        self._record_m3_model_publication(req, update)
+        return result
 
     def _transaction_batch(self, reqs, updates):
         preps = [self._prep_policy_item(r) for r in reqs]
@@ -1738,6 +1823,8 @@ class ActionModelService:
             if prep["state_token"] is not None:
                 value = value[1:]
             actions.append(value.detach().cpu().tolist())
+        for req, update in zip(reqs, updates, strict=True):
+            self._record_m3_model_publication(req, update)
         room, byte_room = self.transactions.media_room()
         media = []
         for i, (req, prep) in enumerate(zip(reqs, preps, strict=True)):
@@ -2283,7 +2370,7 @@ class _ActionHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
-def serve(args: ActionServerArgs) -> None:
+def serve(args: ActionServerArgs, *, configure_owner=None) -> None:
     if args.dump_dir is not None:
         # Create dump dir up front so it's obvious where outputs will go.
         dump_root = Path(args.dump_dir).resolve()
@@ -2291,6 +2378,8 @@ def serve(args: ActionServerArgs) -> None:
         log.info(f"[action-server] dump_root={str(dump_root)} dump_every={args.dump_every}")
 
     service = ActionModelService(args)
+    if configure_owner is not None:
+        configure_owner(service)
 
     local_ip = get_local_ip()
     log.info(
