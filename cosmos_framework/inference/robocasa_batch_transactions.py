@@ -773,6 +773,7 @@ class BatchedSessionTransactions(SessionTransactions):
     def media_result(self, proof, key, sha):
         with self._lock:
             lease = self._lease(proof)
+            self._require_m3_owner(lease)
             job = self._media.get(key)
             if job is None:
                 return self._reply(200, {"request_key": key, "payload_sha256": sha, "media": {"status": "unavailable"}})
@@ -799,6 +800,7 @@ class BatchedSessionTransactions(SessionTransactions):
     def media_ack(self, proof, key, sha, receipt=None):
         with self._lock:
             lease = self._lease(proof)
+            self._require_m3_owner(lease)
             if key in self._media:
                 job = self._media[key]
                 if job.ticket.lease != self._lease(proof) or job.ticket.payload_sha256 != sha or job.state != "READY":

@@ -72,6 +72,7 @@ class TransactionPolicyClient:
         self._registration_pending = False
         self.agreed_capabilities = frozenset()
         self.registration_ack = None
+        self.last_end_ack = None
 
     def _call(self, method, path, deadline, *, on_retry=None, managed=False, **kwargs):
         while True:
@@ -135,6 +136,7 @@ class TransactionPolicyClient:
         ):
             raise ValueError("registration ACK identity/capability mismatch")
         self._bind_registration_ack(value)
+        self.last_end_ack = None
         self.lease = lease
         self._registration_pending = False
         return dict(lease)
@@ -152,6 +154,7 @@ class TransactionPolicyClient:
         if not isinstance(lease, dict) or set(lease) != set(SessionLease.__dataclass_fields__):
             raise ValueError("exact coordinator assignment required")
         self._bind_registration_ack(ack)
+        self.last_end_ack = None
         self.lease = json.loads(json_bytes(lease))
         return dict(self.lease)
 
@@ -339,6 +342,11 @@ class TransactionPolicyClient:
             if reply.get("acknowledged") is True:
                 if status != 200 or any(reply.get(k) != v for k, v in self.lease.items() if k != "capability"):
                     raise ValueError("Session End ACK identity mismatch")
+                if "native_end_ref" in reply:
+                    if not self.agreed_capabilities:
+                        raise ValueError("native End evidence requires the negotiated capability")
+                    receipt_ref(reply["native_end_ref"])
+                self.last_end_ack = json.loads(json_bytes(reply))
                 self.lease = None
                 self.agreed_capabilities = frozenset()
                 self.registration_ack = None

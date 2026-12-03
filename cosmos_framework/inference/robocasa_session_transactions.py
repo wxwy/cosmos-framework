@@ -199,6 +199,7 @@ class _Ticket:
     m3_frontier: int = 0
     m3_local_before: int = 0
     m3_publication: dict | None = None
+    m3_admission_ref: dict | None = None
     m3_local_entered: bool = False
     m3_commit_entered: bool = False
     m3_settlement: str | None = None
@@ -264,6 +265,9 @@ class SessionTransactions:
         self._m3_last = {}
         self._m3_rejected = {}
         self._m3_receipts = {}
+        self._m3_deployment_session = None
+        self._m3_owner_lost = False
+        self._m3_end = None
         self.http_slots = threading.BoundedSemaphore(len(self.slot_ids) + 1)
 
     def enable_m3(self, supported=(GOALS, PREDICTIONS)):
@@ -298,7 +302,7 @@ class SessionTransactions:
                 or origin["policy_session_id"] != lease.session_id
                 or origin["server_epoch"] != lease.server_epoch
                 or origin["native_episode_id"] != lease.episode_id
-                or not callable(authority.dispatch_ref)
+                or not any(callable(getattr(authority, method, None)) for method in ("dispatch_ref", "verify_goal"))
                 or not callable(verify_text)
             ):
                 raise ValueError("M3 authority differs from the negotiated native Episode")
@@ -308,6 +312,57 @@ class SessionTransactions:
             provider.install_m3(authority)
             self._m3_authority = authority
             self._m3_verify_text = verify_text
+
+    def install_deployment_m3(self, authority, identity, selected, *, verify_text):
+        """Resolve the private install against the actual registered lease."""
+        with self._lock:
+            lease = self._leases.get(identity["slot_id"])
+            origin = authority.origin
+            fields = {
+                "native_attempt_id": "attempt_id", "assignment_generation": "generation", "manifest_digest": "manifest_digest",
+                "physical_slot_id": "slot_id", "native_episode_index": "episode_index", "official_task_id": "task",
+            }
+            if (
+                lease is None
+                or type(identity["generation"]) is not int
+                or type(identity["episode_index"]) is not int
+                or lease.identity() != identity
+                or self._m3_owner_lost
+                or self._m3_leases.get(lease.session_id) != selected
+                or any(origin.get(field) != identity[key] for field, key in fields.items())
+            ):
+                raise ValueError("private owner install lacks the matching negotiated native lease")
+            self.install_m3(authority, asdict(lease), verify_text=verify_text)
+            self._m3_deployment_session = lease.session_id
+
+    def retire_deployment_m3(self, identity, end_ref):
+        with self._lock:
+            lease = self._closed.get(identity["slot_id"])
+            if (
+                lease is None or lease.identity() != identity
+                or self._m3_end != (lease.session_id, end_ref)
+                or self._m3_deployment_session != lease.session_id
+            ):
+                raise ValueError("managed Policy retirement requires the actual native End ACK")
+            self._disable_m3_owner()
+
+    def abandon_deployment_m3(self, identity=None):
+        """A dead owner cannot leave a new managed request or publication enabled."""
+        with self._lock:
+            if identity is not None and identity["session_id"] != self._m3_deployment_session:
+                raise ValueError("foreign lost native owner")
+            self._disable_m3_owner()
+            for ticket in self._tickets.values():
+                if ticket.m3_budget is not None:
+                    ticket.cancelled = True
+            self._changed.notify_all()
+
+    def _disable_m3_owner(self):
+        self._m3_owner_lost = True
+        self.m3_capabilities = frozenset()
+        self._m3_authority = None
+        self._m3_verify_text = None
+        self._m3_receipts.clear()
 
     def _native_ticket(self, ticket):
         return {
@@ -323,9 +378,14 @@ class SessionTransactions:
     def read_m3_proof(self, kind, lookup):
         """Trusted owner readback. There is no client endpoint for this store."""
         with self._lock:
+            if self._m3_owner_lost:
+                return None
             if kind == "NativeTicketBindingV1" and type(lookup) is dict:
                 ticket = self._tickets.get(lookup.get("request_key"))
-                if ticket is None or ticket.m3_budget is None or self.clock() >= ticket.deadline:
+                if (
+                    ticket is None or ticket.m3_budget is None or ticket.cancelled
+                    or ticket.lease.slot_id in self._closing or self.clock() >= ticket.deadline
+                ):
                     return None
                 body = self._native_ticket(ticket)
                 fields = ("lease_identity_sha256", "policy_session_id", "request_key", "payload_sha256")
@@ -343,15 +403,26 @@ class SessionTransactions:
         return {"artifact_id": f"native/{self.server_epoch}/{kind}/{pin}", "sha256": pin}, (kind, raw)
 
     def _resolve_m3(self, ticket, locator):
-        from policy_runtime.m3 import resolve_goal_context
-
-        authority = self._m3_authority
+        # The native and Root short locks are both free during remote verification.
+        authority, verify_text = self._m3_authority, self._m3_verify_text
+        if authority is None or verify_text is None:
+            raise ValueError("managed native lease has no live Root authority")
         native = self._native_ticket(ticket)
-        dispatch = authority.dispatch_ref(ticket.key, ticket.payload_sha256)
-        verified = resolve_goal_context(
-            locator, native_ticket=native, g2_identity=ticket.payload["g2"]["identity"],
-            admitted_dispatch=dispatch, authority=authority,
-        )
+        identity_record = ticket.payload["g2"]["identity"]
+        verify = getattr(authority, "verify_goal", None)
+        text_input = None
+        if verify is not None:
+            result = verify(locator, native, identity_record, deadline=ticket.deadline)
+            verified = result["verified_context"]
+            text_input = result["effective_text"], result["goal_text_recipe"], result["activation_S"]
+        else:
+            from policy_runtime.m3 import resolve_goal_context
+
+            dispatch = authority.dispatch_ref(ticket.key, ticket.payload_sha256)
+            verified = resolve_goal_context(
+                locator, native_ticket=native, g2_identity=identity_record,
+                admitted_dispatch=dispatch, authority=authority,
+            )
         prediction = ticket.m3_prediction
         if prediction is not None and (
             prediction["run_id"] != verified["scope"]["run_id"]
@@ -361,7 +432,7 @@ class SessionTransactions:
         ):
             raise ValueError("prediction generation belongs to a foreign active goal")
         identity = self.conditions.validate_request(ticket.payload, verified_context=verified)
-        text = self._m3_verify_text(verified, authority, identity)
+        text = verify_text(verified, authority, identity, text_input=text_input)
         return ModelContext(verified, authority, ticket.m3_local_before, text)
 
     def _prepare_local(self, ticket):
@@ -377,7 +448,7 @@ class SessionTransactions:
         return self.adapter.prepare(ticket.payload, m3_local_frontier=ticket.m3_local_before)
 
     def _m3_failure_reply(self, ticket, *, admitted):
-        if len(self._m3_receipts) >= MAX_M3_RECEIPTS:
+        if self._m3_owner_lost or len(self._m3_receipts) >= MAX_M3_RECEIPTS:
             return None
         disposition = "aborted" if admitted else "rejected"
         proof = {
@@ -387,7 +458,15 @@ class SessionTransactions:
             "quiescent": True,
             "admitted": admitted,
             "disposition": disposition,
+            "F": ticket.m3_frontier,
         }
+        if admitted:
+            if ticket.m3_admission_ref is None:
+                raise RuntimeError("admitted M3 abort lacks native verified context")
+            proof["verified_context_ref"] = ticket.m3_admission_ref
+            proof["permit_generation"] = ticket.m3_context.verified["permit_generation"]
+            if ticket.m3_prediction is not None:
+                proof["m3_prediction"] = ticket.m3_prediction
         ref, row = self._m3_ref("NativeSettlement", proof)
         self._m3_receipts[ref["artifact_id"]] = row
         return self._reply(409, {**proof, "state": disposition.upper(), "settlement_ref": ref})
@@ -400,6 +479,7 @@ class SessionTransactions:
             or ticket.lease.slot_id in self._closing
             or self.clock() >= ticket.deadline
             or ticket.m3_commit_entered
+            or ticket.m3_admission_ref is None
             or (ticket.m3_local_entered and ticket.m3_local_before != ticket.m3_frontier)
         ):
             return
@@ -492,6 +572,9 @@ class SessionTransactions:
                 if record == expected and agreed == self._m3_leases.get(current.session_id, frozenset()):
                     return self._registration_reply(current)
                 raise ValueError("previous physical Slot assignment has not received End ACK")
+            ended = self._closed.get(slot)
+            if ended is not None and ended.session_id == self._m3_deployment_session and not self._m3_owner_lost:
+                raise ValueError("native managed slot awaits owner retirement")
             if agreed and (self._m3_leases or self._m3_authority is not None):
                 raise ValueError("Provider already belongs to a managed native Episode")
             if record["generation"] <= self._generations[slot]:
@@ -528,8 +611,15 @@ class SessionTransactions:
             raise ValueError("stale or foreign assignment")
         return lease
 
+    def _require_m3_owner(self, lease):
+        if self._m3_owner_lost and (
+            lease.session_id == self._m3_deployment_session or lease.session_id in self._m3_leases
+        ):
+            raise ValueError("managed native lease has no live Root authority")
+
     def _usable(self, lease):
         self._healthy()
+        self._require_m3_owner(lease)
         if lease.slot_id in self._closing or lease.slot_id in self._failed:
             raise RuntimeError("Episode closing/failed; explicit End and a new Attempt required")
 
@@ -631,8 +721,8 @@ class SessionTransactions:
 
     def _reserve_m3_ticket(self, lease, payload, raw, payload_sha, budget, deadline, frontier, prediction):
         session = lease.session_id
-        if self._m3_authority is None:
-            raise ValueError("managed native lease has no installed Root authority")
+        if self._m3_authority is None or self._m3_owner_lost:
+            raise ValueError("managed native lease has no live Root authority")
         key = digest(prediction_wire(self.protocol, lease.identity(), frontier, prediction))
         frozen_budget = json_bytes(budget)
         last = self._m3_last.get(session)
@@ -667,7 +757,7 @@ class SessionTransactions:
             raise ValueError("one queued/inflight/undelivered M3 Ticket per physical Slot")
         if sum(t.size for t in self._tickets.values()) + len(raw) > self.max_bytes:
             raise RuntimeError("bounded encoded-request capacity exhausted")
-        if len(self._m3_receipts) > MAX_M3_RECEIPTS - 2:
+        if len(self._m3_receipts) > MAX_M3_RECEIPTS - 3:
             raise RuntimeError("bounded native M3 receipt capacity exhausted")
         ticket = _Ticket(
             key, payload_sha, lease, payload, len(raw), deadline, self.clock(),
@@ -680,6 +770,7 @@ class SessionTransactions:
     def _admit_m3_ticket(self, ticket, locator):
         try:
             context = self._resolve_m3(ticket, locator)
+            context_ref, context_record = self._m3_ref("VerifiedPredictionContextV1", context.verified)
             with self._lock:
                 self._fence(ticket)
                 ticket.m3_context = context
@@ -687,19 +778,24 @@ class SessionTransactions:
                 reply = self._pending(ticket)
                 session = ticket.lease.session_id
                 previous = self._m3_last.get(session)
+                proofs = {**self._m3_receipts, context_ref["artifact_id"]: context_record}
+                ticket.m3_admission_ref = context_ref
                 self._m3_last[session] = ticket
                 try:
                     self._schedule(ticket)
                 except BaseException:
+                    ticket.m3_admission_ref = None
                     if previous is None:
                         self._m3_last.pop(session)
                     else:
                         self._m3_last[session] = previous
                     raise
+                self._m3_receipts = proofs
             return reply
         except BaseException as error:
             with self._lock:
                 ticket.quiescent = True
+                ticket.m3_context = None
                 ticket.state = "ABORTED"
                 self._release(ticket)
                 reply = None
@@ -804,6 +900,7 @@ class SessionTransactions:
         )
 
     def _result(self, lease, key, payload_sha):
+        self._require_m3_owner(lease)
         ticket = self._tickets.get(key)
         failure = self._failed.get(lease.slot_id)
         if failure is not None and failure["request_key"] == key:
@@ -862,7 +959,7 @@ class SessionTransactions:
             lease = self._lease(proof, closed=True)
             slot = lease.slot_id
             if slot not in self._leases:
-                return self._reply(200, {"acknowledged": True, **lease.identity()})
+                return self._end_ack(lease)
             if self._closing.setdefault(slot, "DRAINING") == "DRAINING":
                 owned = [ticket for ticket in self._tickets.values() if ticket.lease == lease]
                 for ticket in owned:
@@ -880,7 +977,29 @@ class SessionTransactions:
             del self._leases[slot]
             self._closed[slot] = lease
             del self._closing[slot]
-            return self._reply(200, {"acknowledged": True, **lease.identity()})
+            return self._end_ack(lease)
+
+    def _end_ack(self, lease):
+        evidence = {}
+        if self._m3_end is not None and self._m3_end[0] == lease.session_id:
+            evidence["native_end_ref"] = self._m3_end[1]
+        return self._reply(200, {"acknowledged": True, **lease.identity(), **evidence})
+
+    def _record_m3_end(self, lease, local_commit):
+        body = {
+            "schema": "psm_m3_native_end_v1",
+            "lease_identity_sha256": digest(lease.identity()),
+            "policy_session_id": lease.session_id,
+            "native_episode_id": lease.episode_id,
+            "server_epoch": lease.server_epoch,
+            "L": 0 if local_commit is None else local_commit.frontier,
+            "quiescent": True,
+            "local_cleared": True,
+            "acknowledged": True,
+        }
+        ref, row = self._m3_ref("NativeEndV1", body)
+        self._m3_receipts[ref["artifact_id"]] = row
+        self._m3_end = lease.session_id, ref
 
     def _complete_end_cleanups(self):
         # Called under the actor lock at a proven idle point or at the end of
@@ -898,7 +1017,10 @@ class SessionTransactions:
                     for ticket in tuple(self._tickets.values()):
                         if ticket.lease == lease:
                             self._release(ticket)
+                    local_commit = self._responses.get(lease.session_id)
                     self._reset_session(lease.session_id)
+                    if lease.session_id == self._m3_deployment_session and not self._m3_owner_lost:
+                        self._record_m3_end(lease, local_commit)
                 except BaseException:
                     self._closing[slot] = "FAILED"
                     self._quarantined = True

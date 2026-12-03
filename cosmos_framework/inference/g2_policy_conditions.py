@@ -384,12 +384,19 @@ class G2ConditionRuntime:
                 global_kvs.append(global_kv)
                 if managed is not None:
                     selection_ref = receipt_ref(self.provider.selection_for(verified["ticket"]["request_key"]))
-                    selection = managed.authority.receipts.get("ProviderSelectionV1", selection_ref)
+                    read_selection = getattr(managed.authority, "selection_evidence", None)
+                    if read_selection is None:
+                        receipts = managed.authority.receipts
+                        selection = receipts.get("ProviderSelectionV1", selection_ref)
+                        actual = receipts.get("VerifiedPredictionContextV1", selection["verified_context_ref"])
+                        if actual != verified:
+                            raise ValueError("Provider used a different verified goal")
+                    else:
+                        selection = read_selection(verified, selection_ref)
                     verified_ref = receipt_ref(selection["verified_context_ref"])
                     if (
                         selection["ticket"] != verified["ticket"]
                         or selection["stable_goal_key"] != verified["stable_goal_key"]
-                        or managed.authority.receipts.get("VerifiedPredictionContextV1", verified_ref) != verified
                     ):
                         raise ValueError("native Policy input lacks its verified Provider selection")
                     managed_conditions.append((managed, {

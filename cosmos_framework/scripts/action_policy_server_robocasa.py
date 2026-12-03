@@ -98,6 +98,7 @@ from cosmos_framework.inference.robocasa_session_transactions import (
     MAX_BODY,
     Reply,
     SessionTransactions,
+    digest,
     identifier,
     json_bytes,
     monotonic_clock_domain,
@@ -541,6 +542,8 @@ class ActionServerArgs(pydantic.BaseModel):
     transaction_profile: Literal["legacy", "b1", "batch"] = "legacy"
     """Opt-in Phase B transaction/B1 API. Does not enable multi-Sim or B>1."""
     transaction_owner_token_file: Path | None = None
+    m3_owner_bootstrap_fd: pydantic.StrictInt | None = None
+    """Private deployment's inherited descriptor for the authenticated M3 owner bridge."""
     history_source: Literal["server_vae", "sim_shared_vae"] = "server_vae"
     local_ttt_history_k: pydantic.StrictInt | None = None
     single_latency_arm: Literal["A", "B", "C"] | None = None
@@ -1365,6 +1368,9 @@ class ActionModelService:
             raise ValueError("M3 requires native transactions")
         self.transactions.install_m3(authority, lease, verify_text=self._verify_m3_goal_text)
 
+    def install_deployment_m3(self, authority, identity, selected):
+        self.transactions.install_deployment_m3(authority, identity, selected, verify_text=self._verify_m3_goal_text)
+
     def get_info(self) -> dict[str, Any]:
         """Return model / server info for the /info endpoint.
 
@@ -1478,21 +1484,29 @@ class ActionModelService:
         ) as kwargs:
             yield kwargs
 
-    def _verify_m3_goal_text(self, verified, owner, identity):
+    def _verify_m3_goal_text(self, verified, owner, identity, *, text_input=None):
         native = self.g2_native_authority
         if native is None:
             raise ValueError("verified goal requires the frozen native text recipe")
         stable = verified["stable_goal_binding"]
-        activation = owner.receipts.get("GoalContextActivationV1", verified["activation_ref"])
-        effective = owner.receipts.get("EffectiveGoalText", stable["effective_text_ref"])
-        goal_recipe = owner.receipts.get("GoalTextRecipe", stable["text_recipe_ref"])
+        if text_input is None:
+            activation = owner.receipts.get("GoalContextActivationV1", verified["activation_ref"])
+            effective = owner.receipts.get("EffectiveGoalText", stable["effective_text_ref"])
+            goal_recipe = owner.receipts.get("GoalTextRecipe", stable["text_recipe_ref"])
+            activation_S = activation["available_publication"]["S"]
+        else:
+            effective, goal_recipe, activation_S = text_input
         if (
             effective["schema"] != "g2_goal_language_record_v1"
             or effective["augmented_instruction"] != verified["effective_instruction"]
             or hashlib.sha256(effective["original_instruction"].encode()).hexdigest()
             != stable["original_instruction_sha256"]
             or effective["recipe"] != goal_recipe
-            or effective["spatial_frame"] != activation["available_publication"]["S"]
+            or type(activation_S) is not int
+            or not 0 <= activation_S <= verified["available_publication"]["S"]
+            or effective["spatial_frame"] != activation_S
+            or digest(effective) != stable["effective_text_ref"]["sha256"]
+            or digest(goal_recipe) != stable["text_recipe_ref"]["sha256"]
         ):
             raise ValueError("verified goal text, original source frame or recipe has changed")
         native.validate_sample(
@@ -2371,16 +2385,44 @@ class _ActionHandler(BaseHTTPRequestHandler):
 
 
 def serve(args: ActionServerArgs, *, configure_owner=None) -> None:
-    if args.dump_dir is not None:
-        # Create dump dir up front so it's obvious where outputs will go.
-        dump_root = Path(args.dump_dir).resolve()
-        dump_root.mkdir(parents=True, exist_ok=True)
-        log.info(f"[action-server] dump_root={str(dump_root)} dump_every={args.dump_every}")
+    owner_fd = getattr(args, "m3_owner_bootstrap_fd", None)
+    endpoint = None
+    if owner_fd is not None:
+        if configure_owner is not None:
+            raise ValueError("one authoritative Policy owner startup path required")
+        from cosmos_framework.inference.robocasa_m3_deployment import bind_policy_owner, open_policy_owner_endpoint
 
-    service = ActionModelService(args)
-    if configure_owner is not None:
-        configure_owner(service)
+        endpoint = open_policy_owner_endpoint(owner_fd)
 
+    service, binding = None, None
+    try:
+        if args.dump_dir is not None:
+            dump_root = Path(args.dump_dir).resolve()
+            dump_root.mkdir(parents=True, exist_ok=True)
+            log.info(f"[action-server] dump_root={str(dump_root)} dump_every={args.dump_every}")
+        service = ActionModelService(args)
+        if endpoint is not None:
+            binding = bind_policy_owner(service, endpoint)
+        elif configure_owner is not None:
+            binding = configure_owner(service)
+        _serve_http(args, service)
+    finally:
+        try:
+            if binding is not None:
+                binding.close()
+            elif endpoint is not None:
+                endpoint.close()
+        finally:
+            if service is not None and service.transactions is not None:
+                if not service.transactions.close():
+                    log.error("Session actor cleanup unproven; owned-process decommission is required")
+                conditions = service.g2_conditions
+                close = getattr(conditions.provider, "close", None) if conditions is not None else None
+                if close is not None:
+                    close()
+
+
+def _serve_http(args, service):
     local_ip = get_local_ip()
     log.info(
         f"[action-server] starting host={args.host} port={int(args.port)} "
@@ -2399,19 +2441,10 @@ def serve(args: ActionServerArgs, *, configure_owner=None) -> None:
 
     httpd: ThreadingHTTPServer = ThreadingHTTPServer((args.host, int(args.port)), _ActionHandler)
     setattr(httpd, "service", service)
-    if service.transactions is None:
-        httpd.serve_forever()
-        return
     try:
         httpd.serve_forever()
     finally:
         httpd.server_close()
-        if service.transactions is not None and not service.transactions.close():
-            log.error("Session actor cleanup unproven; owned-process decommission is required")
-        conditions = service.g2_conditions
-        close = getattr(conditions.provider, "close", None) if conditions is not None else None
-        if close is not None:
-            close()
 
 
 def main() -> None:
