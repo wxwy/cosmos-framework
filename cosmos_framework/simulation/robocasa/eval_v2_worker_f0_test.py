@@ -12,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from cosmos_framework.evaluation.robocasa_v2 import store, wire
-from cosmos_framework.simulation.robocasa import egl_lifecycle, eval_v2_slot, eval_v2_worker
+from cosmos_framework.simulation.robocasa import egl_lifecycle, eval_v2_worker, render_devices
 
 
 class CpuEnvironment:
@@ -126,11 +126,11 @@ def native_slot(tmp_path, monkeypatch):
 
 
 @contextmanager
-def worker(slot, **options):
+def worker(slot):
     client, native = socket.socketpair()
     with client, native, ThreadPoolExecutor(max_workers=1) as thread:
         client.settimeout(4)
-        done = thread.submit(eval_v2_worker.serve, native, slot.cfg, factory=slot.factory, **options)
+        done = thread.submit(eval_v2_worker.serve, native, slot.cfg, factory=slot.factory)
         try:
             ready = wire.receive(client)
             assert ready["kind"] == "READY" and ready["state"] == "IDLE"
@@ -160,6 +160,7 @@ def test_stock_worker_progression_has_no_private_f0_fence(native_slot):
     slot = native_slot
     slot.env.initial_success = True
     with worker(slot) as actor:
+        assert "private_f0" not in actor.ready
         start = request(slot, actor, "start_episode", "start", attempt=slot.attempt, grant=slot.grant)
         assert start["state"] == "ENV_READY"
         first = request(slot, actor, "initialize", "init-0")
@@ -173,201 +174,27 @@ def test_stock_worker_progression_has_no_private_f0_fence(native_slot):
     assert [call for call, _ in slot.env.calls] == ["construct", "reset", "reset", "close"]
 
 
-class F0BindingFixture:
-    """CPU substitute for the private Root admission and Reader callbacks."""
+def test_private_release_rejection_precedes_renderer(native_slot, monkeypatch):
+    fixture = native_slot
+    fixture.cfg["private_f0"] = {}
+    parent = ModuleType("environment")
+    private = ModuleType("environment.f0_private")
+    monkeypatch.setitem(sys.modules, "environment", parent)
+    monkeypatch.setattr(parent, "f0_private", private, raising=False)
 
-    def __init__(self, fixture):
-        self.fixture = fixture
-        self.requests = []
-        self.initialized = None
-        self.closed = None
-        self.sample = None
-        self.native_return = None
-        self.before_reply = None
+    def deny(cfg, *, test_factory):
+        assert test_factory and cfg is fixture.cfg
+        assert cfg["rendering"]["backend"] == "osmesa"
+        raise ValueError("fixture unconsumed F0 release")
 
-    def bind(self, *, slot, startup_receipt):
-        assert slot.state == "IDLE"
-        assert threading.get_ident() == startup_receipt["owner_thread"]
-        self.slot, self.startup = slot, startup_receipt
-        return self
+    def unexpected_rendering(*args, **kwargs):
+        pytest.fail("a rejected private launch touched rendering")
 
-    def before_dispatch(self, message, *, request_sha256):
-        assert threading.get_ident() == self.startup["owner_thread"]
-        assert message["nonce"] == self.startup["nonce"]
-        assert request_sha256 == store.digest(message)
-        if message["op"] == "start_episode" and (
-            message["attempt"] != self.fixture.attempt
-            or message.get("grant") != self.fixture.grant
-            or message.get("health_only", False) is not False
-        ):
-            raise ValueError("fixture F0 scope rejected")
-        self.requests.append((message["request_id"], request_sha256))
-
-    def initialize_return(self, message, result, *, request_sha256, native_response_sha256):
-        assert threading.get_ident() == self.startup["owner_thread"]
-        if self.native_return is not None:
-            assert result is self.native_return[0]
-        assert self.slot.reset_index == 0
-        self.sample = self.slot.engine.environment.backend.reset_observation
-        assert self.sample is self.slot.engine.observation
-        assert native_response_sha256 == store.digest(result)
-        self.initialized = self.proof(message, request_sha256, native_response_sha256)
-        if self.before_reply is not None:
-            self.before_reply()
-        return self.initialized
-
-    def cleanup_return(self, message, result, *, request_sha256, native_response_sha256):
-        assert threading.get_ident() == self.startup["owner_thread"]
-        assert native_response_sha256 == store.digest(result)
-        assert result["egl_lifecycle"]["owner_thread"] == self.startup["owner_thread"]
-        self.closed = {
-            **self.proof(message, request_sha256, native_response_sha256),
-            "initialize_sha256": store.digest(self.initialized) if self.initialized is not None else None,
-        }
-        return self.closed
-
-    @staticmethod
-    def proof(message, request_sha256, native_response_sha256):
-        return {
-            "request_id": message["request_id"],
-            "nonce": message["nonce"],
-            "request_sha256": request_sha256,
-            "native_response_sha256": native_response_sha256,
-        }
-
-
-START, INITIALIZE, CLOSE, REPLAY = (char * 32 for char in "1234")
-
-
-def start_f0(slot, actor):
-    return request(slot, actor, "start_episode", START, attempt=slot.attempt, grant=slot.grant)
-
-
-def test_private_worker_binds_same_initialize_and_v5_receipts(native_slot, monkeypatch):
-    slot = native_slot
-    f0 = F0BindingFixture(slot)
-    native_values = []
-    initialize = eval_v2_slot.SimSlot.initialize
-
-    def remember_original(instance):
-        result = initialize(instance)
-        native_values.append(result)
-        return result
-
-    monkeypatch.setattr(eval_v2_slot.SimSlot, "initialize", remember_original)
-    f0.native_return = native_values
-    with worker(slot, private_f0=f0.bind) as actor:
-        assert start_f0(slot, actor)["state"] == "ENV_READY"
-        response = request(slot, actor, "initialize", INITIALIZE)
-        assert response["initial_success"] is False and response["sampling"]["environment_reset_index"] == 0
-        assert response["private_f0"] == f0.initialized
-        assert "private_f0" not in native_values[0] and "request_id" not in native_values[0]
-        assert f0.initialized["native_response_sha256"] == store.digest(native_values[0])
-        closed = request(slot, actor, "close", CLOSE)
-        assert closed["closed"] is True and closed["clean"] is False
-        proof = check_stock_receipt(slot, actor.ready, closed)
-        assert closed["private_f0"] == f0.closed
-        assert f0.closed["initialize_sha256"] == store.digest(f0.initialized)
-        assert f0.closed["native_response_sha256"] == store.digest(
-            {"closed": True, "clean": False, "egl_lifecycle": proof}
-        )
-        assert [rid for rid, _ in f0.requests] == [START, INITIALIZE, CLOSE]
-        assert actor.done.result(4) is None
-    assert [call for call, _ in slot.env.calls] == ["construct", "reset", "close"]
-    assert len({owner for _, owner in slot.env.calls}) == 1
-
-
-@pytest.mark.parametrize("after_start", [False, True])
-def test_private_close_before_initialize_keeps_only_the_native_retirement_proof(native_slot, after_start):
-    slot = native_slot
-    f0 = F0BindingFixture(slot)
-    with worker(slot, private_f0=f0.bind) as actor:
-        if after_start:
-            start_f0(slot, actor)
-        closed = request(slot, actor, "close", CLOSE)
-        assert closed["closed"] is True and closed["clean"] is not after_start
-        proof = check_stock_receipt(slot, actor.ready, closed)
-        assert closed["private_f0"]["initialize_sha256"] is None
-        assert f0.closed["native_response_sha256"] == store.digest(
-            {"closed": True, "clean": not after_start, "egl_lifecycle": proof}
-        )
-        assert actor.done.result(4) is None
-    assert f0.initialized is None and f0.sample is None
-    assert [call for call, _ in slot.env.calls] == (["construct", "close"] if after_start else [])
-
-
-@pytest.mark.parametrize(
-    ("progress", "op", "request_id", "foreign", "dispatched"),
-    [
-        (0, "initialize", INITIALIZE, None, []),
-        (0, "execute", INITIALIZE, None, []),
-        (0, "observe", INITIALIZE, None, []),
-        (0, "start_episode", START, "nonce", []),
-        (0, "start_episode", START, "grant", []),
-        (1, "start_episode", REPLAY, None, ["construct", "close"]),
-        (1, "initialize", START, None, ["construct", "close"]),
-        (2, "initialize", REPLAY, None, ["construct", "reset", "close"]),
-        (2, "finish_without_session", REPLAY, None, ["construct", "reset", "close"]),
-    ],
-)
-def test_private_receive_denies_before_stock_dispatch(native_slot, progress, op, request_id, foreign, dispatched):
-    slot = native_slot
-    f0 = F0BindingFixture(slot)
-    with worker(slot, private_f0=f0.bind) as actor:
-        if progress >= 1:
-            start_f0(slot, actor)
-        if progress == 2:
-            request(slot, actor, "initialize", INITIALIZE)
-        message = {"op": op, "request_id": request_id, "nonce": slot.cfg["nonce"]}
-        if op == "start_episode":
-            message.update(attempt=slot.attempt, grant=slot.grant)
-        if foreign == "nonce":
-            message["nonce"] = "foreign-nonce"
-        elif foreign == "grant":
-            message["grant"] = dict(slot.grant, seed=23)
-        wire.send(actor.channel, message)
-        assert wire.receive(actor.channel)["kind"] == "FATAL"
-        with pytest.raises(ValueError):
-            actor.done.result(4)
-    assert [call for call, _ in slot.env.calls] == dispatched
-    assert f0.closed is None  # Fallback cleanup is never a scoped Close ACK.
-
-
-def test_lost_initialize_reply_keeps_the_captured_cut_and_never_retries(native_slot):
-    slot = native_slot
-    f0 = F0BindingFixture(slot)
-    captured, release = threading.Event(), threading.Event()
-
-    def wait_before_reply():
-        captured.set()
-        assert release.wait(4)
-
-    f0.before_reply = wait_before_reply
-    with worker(slot, private_f0=f0.bind) as actor:
-        start_f0(slot, actor)
-        wire.send(actor.channel, {"op": "initialize", "request_id": INITIALIZE, "nonce": slot.cfg["nonce"]})
-        try:
-            assert captured.wait(4)
-            actor.channel.shutdown(socket.SHUT_RDWR)
-        finally:
-            release.set()
-        with pytest.raises(OSError):
-            actor.done.result(4)
-    assert f0.initialized["request_id"] == INITIALIZE and f0.sample is not None
-    assert f0.closed is None
-    assert [call for call, _ in slot.env.calls] == ["construct", "reset", "close"]
-
-
-def test_private_cleanup_failure_does_not_repeat_native_free(native_slot):
-    slot = native_slot
-    f0 = F0BindingFixture(slot)
-    slot.env.close_error = RuntimeError("fixture native free is unconfirmed")
-    with worker(slot, private_f0=f0.bind) as actor:
-        start_f0(slot, actor)
-        request(slot, actor, "initialize", INITIALIZE)
-        wire.send(actor.channel, {"op": "close", "request_id": CLOSE, "nonce": slot.cfg["nonce"]})
-        assert wire.receive(actor.channel)["kind"] == "FATAL"
-        with pytest.raises(RuntimeError, match="fixture native free is unconfirmed"):
-            actor.done.result(4)
-    assert f0.closed is None
-    assert [call for call, _ in slot.env.calls] == ["construct", "reset", "close"]
+    private.verify_private_launch = deny
+    monkeypatch.setattr(render_devices, "configure", unexpected_rendering)
+    client, native = socket.socketpair()
+    with client, native:
+        with pytest.raises(ValueError, match="fixture unconsumed F0 release"):
+            eval_v2_worker.serve(native, fixture.cfg, factory=fixture.factory)
+        assert wire.receive(client)["kind"] == "FATAL"
+    assert fixture.env.calls == []

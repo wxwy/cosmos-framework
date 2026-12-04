@@ -15,38 +15,7 @@ from types import SimpleNamespace
 from cosmos_framework.evaluation.robocasa_v2.wire import receive, send
 
 
-def _private_f0_response(hook, message, value, request_sha256):
-    from cosmos_framework.evaluation.robocasa_v2.contract import canonical
-
-    native_bytes = canonical(value)
-    evidence = hook(
-        message,
-        value,
-        request_sha256=request_sha256,
-        native_response_sha256=hashlib.sha256(native_bytes).hexdigest(),
-    )
-    if (
-        type(evidence) is not dict
-        or not evidence
-        or canonical(value) != native_bytes
-        or hashlib.sha256(canonical(message)).hexdigest() != request_sha256
-    ):
-        raise ValueError("private F0 result capture changed or omitted native evidence")
-    # Only the enclosing wire response gets the evidence. Keep the stock return untouched.
-    return dict(json.loads(native_bytes), private_f0=evidence)
-
-
-def serve(channel, cfg, *, factory=None, private_f0=None):
-    """Serve the Actor socket, optionally under a private F0 release.
-
-    The trusted Root launcher consumes the durable release before calling this entry.
-    Its `private_f0(slot=..., startup_receipt=...)` binder runs on the Worker thread
-    before READY. The binder returns an object with `before_dispatch(message,
-    request_sha256=...)`, which admits by returning None or rejects by raising.
-    `initialize_return` and `cleanup_return` get that message, the unmodified
-    native return, and both SHA-256 digests. They return JSON evidence for
-    the private_f0 response field. EOF or failure does not issue a Close reply.
-    """
+def serve(channel, cfg, *, factory=None):
     started = time.perf_counter()
     timings = {}
     # Factory is a Python CPU test boundary, never selectable via production CLI.
@@ -63,6 +32,7 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
     cleanup_attempted = False
     cleanup_response = None
     primary_error = None
+    private_f0 = "private_f0" in cfg
 
     def cleanup():
         nonlocal cleanup_attempted, cleanup_response
@@ -122,20 +92,26 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
                 if runtime_spec is None or runtime_spec.origin is None:
                     raise ValueError("missing Root G2 runtime origin")
                 modules["g2_runtime"] = Path(runtime_spec.origin)
-            if cfg["settings"].get("environment_runtime") is True:
+            if cfg["settings"].get("environment_runtime") is True or private_f0:
                 from importlib.util import find_spec
                 from inspect import signature
 
                 if g2_profile != "g2_r2" or "on_env_step" not in signature(native.run_policy).parameters:
                     raise ValueError("W1 Actor requires R2 and the W2-owned env.step seam")
-                for name, module in {
+                w1_sources = {
                     "w1_environment___init__": "environment",
                     "w1_environment_contracts": "environment.contracts",
                     "w1_environment_robocasa": "environment.robocasa",
                     "w1_environment_runtime": "environment.runtime",
                     "w1_environment_spatial": "environment.spatial",
                     "w1_nav_session": "g2.online.nav_session",
-                }.items():
+                }
+                if private_f0:
+                    w1_sources.update(
+                        private_f0_entry="environment.f0_private",
+                        private_f0_reader="environment.f0_reader",
+                    )
+                for name, module in w1_sources.items():
                     spec = find_spec(module)
                     if spec is None or spec.origin is None:
                         raise ValueError(f"missing Root W1 source origin: {module}")
@@ -174,6 +150,11 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
                     or hashlib.sha256(file.read_bytes()).hexdigest() != expected["sha256"]
                 ):
                     raise ValueError("native import origin/source mismatch")
+        if private_f0:
+            from environment import f0_private
+
+            # Consume the one-shot worker claim against the unmodified launch config.
+            launch = f0_private.verify_private_launch(cfg, test_factory=factory is not None)
         stage = time.perf_counter()
         rendering = render_devices.configure(cfg["rendering"])
         timings["render_proof"] = (time.perf_counter() - stage) * 1000
@@ -192,25 +173,9 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
         lifecycle = egl_lifecycle.start(cfg, test_factory=factory is not None)
         timings["egl_lifecycle"] = (time.perf_counter() - stage) * 1000
         slot = SimSlot(cfg, factory=factory)
-        f0 = None
-        if private_f0 is not None:
-            from cosmos_framework.evaluation.robocasa_v2.contract import canonical
-            from cosmos_framework.evaluation.robocasa_v2.store import identifier
-
-            if cfg["settings"].get("environment_runtime") is not True:
-                raise ValueError("private F0 requires the W1 environment")
-            f0 = private_f0(slot=slot, startup_receipt=lifecycle.startup_receipt)
-            if not all(
-                callable(getattr(f0, name, None))
-                for name in (
-                    "before_dispatch",
-                    "initialize_return",
-                    "cleanup_return",
-                )
-            ):
-                raise ValueError("incomplete private F0 binding")
-            next_f0_op = "start_episode"
-            f0_requests = set()
+        private_entry = (
+            f0_private.PrivateF0Entry(slot, launch, lifecycle.startup_receipt, cleanup) if private_f0 else None
+        )
         send(
             channel,
             {
@@ -225,25 +190,19 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
                 "runtime_digest": runtime["digest"] if factory is None else "CPU_TEST_FACTORY",
                 "rendering": rendering,
                 "egl_lifecycle": lifecycle.startup_receipt,
+                **({"private_f0": private_entry.ready_identity} if private_entry is not None else {}),
             },
         )
         while True:
             message = receive(channel)
+            if private_entry is not None:
+                send(channel, private_entry.dispatch(message))
+                if message["op"] == "close":
+                    return
+                continue
             if message.get("nonce") != cfg["nonce"]:
                 raise ValueError("actor request identity mismatch")
             op = message.get("op")
-            if f0 is not None:
-                request_id = identifier(message["request_id"])
-                if request_id in f0_requests or (op != "close" and (next_f0_op is None or op != next_f0_op)):
-                    raise ValueError("private F0 operation repeated or out of order")
-                request_bytes = canonical(message)
-                request_sha256 = hashlib.sha256(request_bytes).hexdigest()
-                if f0.before_dispatch(message, request_sha256=request_sha256) is not None:
-                    raise ValueError("invalid private F0 admission result")
-                if request_bytes != canonical(message):
-                    raise ValueError("private F0 admission changed the request")
-                f0_requests.add(request_id)
-                next_f0_op = "initialize" if op == "start_episode" else None
             response = {"request_id": message["request_id"], "nonce": cfg["nonce"]}
             stage = time.perf_counter()
             if op == "start_episode":
@@ -253,10 +212,7 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
                     )
                 )
             elif op == "initialize":
-                value = slot.initialize()
-                response.update(
-                    value if f0 is None else _private_f0_response(f0.initialize_return, message, value, request_sha256)
-                )
+                response.update(slot.initialize())
             elif op == "finish_without_session":
                 response.update(slot.finish_without_session())
             elif op == "execute":
@@ -270,10 +226,7 @@ def serve(channel, cfg, *, factory=None, private_f0=None):
                     )
                 )
             elif op == "close":
-                value = cleanup()
-                response.update(
-                    value if f0 is None else _private_f0_response(f0.cleanup_return, message, value, request_sha256)
-                )
+                response.update(cleanup())
                 send(channel, response)
                 return
             else:
