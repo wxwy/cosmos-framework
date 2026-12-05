@@ -1777,8 +1777,9 @@ class ActionModelService:
         n = len(preps)
         if n != len(updates) or not n:
             raise ValueError("native batch request/prefix cardinality mismatch")
+        video_key = self._input_video_key()
         batch = {
-            self._input_video_key(): [[p["video_padded"]] for p in preps],
+            video_key: [[p["video_padded"]] for p in preps],
             **make_batched_action_processing_fields(
                 ActionProcessingRecord(raw_action_dim=self.raw_action_dim, action_normalizer=None), batch_size=n
             ),
@@ -1818,10 +1819,11 @@ class ActionModelService:
 
         trace = get_trace()
         recorded = None
-        if getattr(getattr(self, "transactions", None), "recording_source", None) is not None:
+        witness = getattr(getattr(self, "transactions", None), "recording_source", None)
+        if witness is not None:
             from cosmos_framework.inference.w7_policy_source import CapturedInputs
 
-            recorded = CapturedInputs()
+            recorded = CapturedInputs(native_inputs=getattr(witness, "native_inputs", False))
         with (
             capture,
             recorded if recorded is not None else nullcontext(),
@@ -1830,6 +1832,11 @@ class ActionModelService:
             span("policy_native_generate", producer="policy"),
             trace.cuda_span("policy_native_generate", producer="policy") if trace else nullcontext(),
         ):
+            if recorded is not None and recorded.native_inputs:
+                try:
+                    recorded.snapshot_batch(reqs, batch, video_key)
+                except Exception:
+                    recorded = None
             samples = self.model.generate_samples_from_batch(
                 batch,
                 guidance=self.cfg.guidance,
@@ -1839,8 +1846,14 @@ class ActionModelService:
                 **self._transaction_prefixes(updates, batch=True),
                 **g2_kwargs,
             )
-            if recorded is not None:
+            if recorded is not None and not recorded.native_inputs:
                 recorded.bind(reqs, preps, getattr(self, "g2_conditions", None), self.cfg.seed)
+        if recorded is not None and recorded.native_inputs:
+            # The G2 context publishes the actual condition when it exits.
+            try:
+                recorded.bind(reqs, preps, getattr(self, "g2_conditions", None), self.cfg.seed)
+            except Exception:
+                recorded = None
         if feature_mode:
             boundaries = (capture.boundary,) if n == 1 else capture.boundaries
             for update, boundary in zip(updates, boundaries, strict=True):
@@ -2439,6 +2452,9 @@ def serve(args: ActionServerArgs, *, configure_owner=None) -> None:
 
 
 def _serve_http(args, service):
+    import signal
+    from threading import current_thread, main_thread
+
     local_ip = get_local_ip()
     log.info(
         f"[action-server] starting host={args.host} port={int(args.port)} "
@@ -2457,10 +2473,28 @@ def _serve_http(args, service):
 
     httpd: ThreadingHTTPServer = ThreadingHTTPServer((args.host, int(args.port)), _ActionHandler)
     setattr(httpd, "service", service)
+    witness = getattr(getattr(service, "transactions", None), "recording_source", None)
+    drain_on_term = getattr(witness, "native_inputs", False) and current_thread() is main_thread()
+    previous_term = None
+    if drain_on_term:
+        previous_term = signal.getsignal(signal.SIGTERM)
+
+        def drain_then_terminate(signum, _frame):
+            signal.signal(signum, previous_term)
+            try:
+                witness.close()
+            finally:
+                signal.raise_signal(signum)
+
+        signal.signal(signal.SIGTERM, drain_then_terminate)
     try:
         httpd.serve_forever()
     finally:
-        httpd.server_close()
+        try:
+            httpd.server_close()
+        finally:
+            if drain_on_term:
+                signal.signal(signal.SIGTERM, previous_term)
 
 
 def main() -> None:
