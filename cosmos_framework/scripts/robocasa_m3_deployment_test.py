@@ -150,6 +150,7 @@ def _serve_policy_process(bootstrap_fd, status_fd, stop_fd, scratch_root, mode):
     from cosmos_framework.inference.g2_native_policy import NativeG2Authority
     from cosmos_framework.inference.robocasa_composite_visual import prepare_robocasa_composite_frame
     from cosmos_framework.scripts.robocasa_transactions_b1_test import server
+    from g2.language.initial_context import InitialLanguageRecipe
     from g2.online.spatial_provider import LiveSpatialProvider
     from g2.online.view_encoder import decode_rgb
     from g2.tests.test_online_spatial_provider import FixtureEncoder, _publish, _recipe
@@ -166,7 +167,7 @@ def _serve_policy_process(bootstrap_fd, status_fd, stop_fd, scratch_root, mode):
             text_recipe=StaticTaskTextRecipe(
                 17, 20, *frame.padded_single_frame.shape[-2:], service.g2_conditions.hooks.tokenizer_identity
             ),
-            initial_language_recipe_id="cpu-goal-recipe", state15_recipe_id=identity.state15_recipe_id,
+            initial_language_recipe_id=InitialLanguageRecipe().recipe_id, state15_recipe_id=identity.state15_recipe_id,
             data_identity=identity.data_version, alignment_version=identity.alignment_version,
             validate_state=NativeG2Authority.validate_state, versions={},
         )
@@ -216,6 +217,7 @@ def _serve_policy_process(bootstrap_fd, status_fd, stop_fd, scratch_root, mode):
 
 @pytest.mark.parametrize("mode", ["success", "reject", "abort", "peer_lost"])
 def test_two_process_native_ticket_reverse_readback_and_terminal(tmp_path, mode):
+    from g2.language.initial_context import goal_language_recipe
     """Stock Policy and actual Root resolver across the agreed authenticated endpoints."""
     import os
     import secrets
@@ -331,7 +333,7 @@ def test_two_process_native_ticket_reverse_readback_and_terminal(tmp_path, mode)
         permit.bind_host(fixture.CALLER[-1], CAPS)
         plan = permit.submit_sequence(fixture.sequence(permit), fixture.CALLER)["plan_ref"]
         text = "Navigate to the fridge."
-        recipe = {"recipe_id": "cpu-goal-recipe"}
+        recipe = goal_language_recipe()
         run = fixture.activate(permit, fixtures, plan, 0, "cpu-run", stable_proof={
             "available_publication": {"S": 0},
             "role_binding_ref": permit.receipts.put("RoleBinding", {

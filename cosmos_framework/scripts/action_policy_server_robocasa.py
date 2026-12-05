@@ -1497,7 +1497,8 @@ class ActionModelService:
         else:
             effective, goal_recipe, activation_S = text_input
         if (
-            effective["schema"] != "g2_goal_language_record_v1"
+            type(goal_recipe) is not dict
+            or effective["schema"] != "g2_goal_language_record_v1"
             or effective["augmented_instruction"] != verified["effective_instruction"]
             or hashlib.sha256(effective["original_instruction"].encode()).hexdigest()
             != stable["original_instruction_sha256"]
@@ -1509,13 +1510,28 @@ class ActionModelService:
             or digest(goal_recipe) != stable["text_recipe_ref"]["sha256"]
         ):
             raise ValueError("verified goal text, original source frame or recipe has changed")
+        base = goal_recipe.get("base_recipe")
+        version = goal_recipe.get("version")
+        if (
+            goal_recipe.keys() != {"version", "base_recipe", "recipe_id"}
+            or version != "g2_goal_spatial_context_v1"
+            or type(base) is not dict
+            or base.get("version") != "g2_initial_spatial_context_review_v1"
+            or base.get("recipe_id") != digest({key: value for key, value in base.items() if key != "recipe_id"})
+            or goal_recipe["recipe_id"] != digest({"version": version, "base_recipe": base})
+            or native.initial_language_recipe_id not in (base["recipe_id"], goal_recipe["recipe_id"])
+        ):
+            raise ValueError("verified managed goal recipe does not derive from the frozen training recipe")
+        # The GoalTextRecipe continues to identify the activation-S language.
+        # The training template remains owned by the checkpoint authority.
+        training_template = native.initial_language_recipe_id
         native.validate_sample(
-            identity, template_identity=goal_recipe["recipe_id"], frames=self.cfg.action_chunk_size + 1,
+            identity, template_identity=training_template, frames=self.cfg.action_chunk_size + 1,
             fps=self.cfg.fps, height=native.text_recipe.height, width=native.text_recipe.width,
         )
         return VerifiedGoalText(
             effective["augmented_instruction"], "goal_spatial_context",
-            stable["effective_text_ref"]["sha256"], goal_recipe["recipe_id"],
+            stable["effective_text_ref"]["sha256"], goal_recipe["recipe_id"], training_template,
         )
 
     def _build_g2_prompt(self, req, *, height, width):
@@ -1537,7 +1553,7 @@ class ActionModelService:
             recipe = authority.text_recipe
             authority.validate_sample(
                 identity,
-                template_identity=task.template_identity,
+                template_identity=task.template_identity if managed is None else task.training_template_identity,
                 frames=self.cfg.action_chunk_size + 1,
                 fps=self.cfg.fps,
                 height=height,

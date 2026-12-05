@@ -79,6 +79,7 @@ class VerifiedGoalText:
     context_scope: str
     identity: str
     template_identity: str
+    training_template_identity: str
 
 
 @dataclass

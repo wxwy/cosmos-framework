@@ -23,6 +23,7 @@ from cosmos_framework.simulation.robocasa.eval_v2_transactions import PolicyTran
 
 class NativeCase:
     def __init__(self, monkeypatch, root, tmp_path, caps):
+        from g2.language.initial_context import InitialLanguageRecipe, goal_language_recipe
         from g2.online.spatial_provider import LiveSpatialProvider
         from g2.tests.test_online_spatial_provider import FixtureEncoder, SOURCE, _publish, _recipe
         from policy_runtime.tests import test_m3_root as fixture
@@ -38,7 +39,7 @@ class NativeCase:
         self.provider = self.runtime.provider = LiveSpatialProvider(tmp_path, self.view_recipe, self.encoder, max_views=4)
         resource = self.publish_views(self.path, frame=0)
         identity = resource.identity
-        self.text_recipe = {"recipe_id": "authoritative-test-goal-recipe"}
+        self.text_recipe = goal_language_recipe()
         # Preserve the actual frozen canvas/sample validator and tokenizer code path.
         from cosmos_framework.inference.robocasa_composite_visual import prepare_robocasa_composite_frame
         import torch
@@ -46,7 +47,7 @@ class NativeCase:
         canvas = prepare_robocasa_composite_frame(torch.zeros(3, 256, 512, dtype=torch.uint8), 256)
         native = self.obj.g2_native_authority = SimpleNamespace(
             text_recipe=StaticTaskTextRecipe(17, 20, *canvas.padded_single_frame.shape[-2:], self.hooks.tokenizer_identity),
-            initial_language_recipe_id=self.text_recipe["recipe_id"],
+            initial_language_recipe_id=InitialLanguageRecipe().recipe_id,
             state15_recipe_id=identity.state15_recipe_id,
             data_identity=identity.data_version,
             alignment_version=identity.alignment_version,
