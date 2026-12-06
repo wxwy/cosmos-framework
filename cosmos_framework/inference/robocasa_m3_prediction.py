@@ -10,6 +10,10 @@ PREDICTIONS = "m3_2_prediction_v1"
 CAPABILITIES = frozenset((GOALS, PREDICTIONS))
 LOCATOR = "m3_1_goal_context_ref_v1"
 PREDICTION = "psm_m3_prediction_v1"
+INITIAL_GOAL_LANGUAGE_VERSION = "g2_initial_goal_spatial_context_v1"
+INITIAL_GOAL_SCOPE_FIELDS = (
+    "environment_id", "scene_id", "episode_id", "task_id", "subtask_id", "revision",
+)
 PREDICTION_FIELDS = {
     "schema", "activation_id", "revision", "run_id", "permit_generation", "prediction_generation", "predecessor_key",
 }
@@ -80,6 +84,34 @@ class VerifiedGoalText:
     identity: str
     template_identity: str
     training_template_identity: str
+
+
+def matches_initial_goal_origin(text, verified, native_scene_id):
+    """Check the sealed F0 text origin against this private goal context."""
+    from cosmos_framework.evaluation.robocasa_v2.contract import digest
+
+    scope = verified["scope"]
+    original = text["original_instruction"]
+    return (
+        verified["schema"] == "psm_m3_verified_prediction_context_v1"
+        and type(scope["revision"]) is int and scope["revision"] == 1
+        and scope["task_id"] == text["task_class"] == "NavigateKitchen"
+        and original == "Navigate to the dishwasher."
+        and type(text["spatial_frame"]) is int and text["spatial_frame"] == 0
+        and text["augmented_instruction"].startswith(
+            f"Task: {original}\nInitial spatial context (world frame; metres; episode frame 0):"
+        )
+        and text.get("initial_goal_origin") == {
+            "scope": {key: scope[key] for key in INITIAL_GOAL_SCOPE_FIELDS},
+            "native_scene_id": native_scene_id,
+            "source_sha256": verified["available_publication"]["source_sha256"],
+            "initial_context_identity": digest({
+                "original_instruction": original,
+                "augmented_instruction": text["augmented_instruction"],
+                "recipe_id": text["recipe"]["base_recipe"]["recipe_id"],
+            }),
+        }
+    )
 
 
 @dataclass

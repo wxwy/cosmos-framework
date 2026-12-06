@@ -93,7 +93,14 @@ from cosmos_framework.inference.robocasa_batch_transactions import (
 )
 from cosmos_framework.inference.robocasa_composite_visual import prepare_robocasa_composite_frame
 from cosmos_framework.inference.robocasa_local_memory_policy import RoboCasaLocalMemoryPolicyAdapter
-from cosmos_framework.inference.robocasa_m3_prediction import GOALS, PREDICTIONS, VerifiedGoalText, model_context
+from cosmos_framework.inference.robocasa_m3_prediction import (
+    GOALS,
+    INITIAL_GOAL_LANGUAGE_VERSION,
+    PREDICTIONS,
+    VerifiedGoalText,
+    matches_initial_goal_origin,
+    model_context,
+)
 from cosmos_framework.inference.robocasa_session_transactions import (
     MAX_BODY,
     Reply,
@@ -1514,7 +1521,7 @@ class ActionModelService:
         version = goal_recipe.get("version")
         if (
             goal_recipe.keys() != {"version", "base_recipe", "recipe_id"}
-            or version != "g2_goal_spatial_context_v1"
+            or version not in ("g2_goal_spatial_context_v1", INITIAL_GOAL_LANGUAGE_VERSION)
             or type(base) is not dict
             or base.get("version") != "g2_initial_spatial_context_review_v1"
             or base.get("recipe_id") != digest({key: value for key, value in base.items() if key != "recipe_id"})
@@ -1525,12 +1532,24 @@ class ActionModelService:
         # The GoalTextRecipe continues to identify the activation-S language.
         # The training template remains owned by the checkpoint authority.
         training_template = native.initial_language_recipe_id
+        context_scope = "goal_spatial_context"
+        if version == INITIAL_GOAL_LANGUAGE_VERSION:
+            if (
+                text_input is None
+                or training_template != base["recipe_id"]
+                or (
+                    verified["scope"]["episode_id"], verified["scope"]["subtask_id"]
+                ) != (identity.episode_id, identity.subtask_id)
+                or not matches_initial_goal_origin(effective, verified, identity.scene_id)
+            ):
+                raise ValueError("initial goal text requires the private original F0 witness")
+            context_scope = "initial_spatial_context"
         native.validate_sample(
             identity, template_identity=training_template, frames=self.cfg.action_chunk_size + 1,
             fps=self.cfg.fps, height=native.text_recipe.height, width=native.text_recipe.width,
         )
         return VerifiedGoalText(
-            effective["augmented_instruction"], "goal_spatial_context",
+            effective["augmented_instruction"], context_scope,
             stable["effective_text_ref"]["sha256"], goal_recipe["recipe_id"], training_template,
         )
 
