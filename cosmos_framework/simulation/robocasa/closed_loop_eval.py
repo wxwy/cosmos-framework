@@ -381,6 +381,9 @@ def run_policy(
         raise ValueError("shared VAE C requires H16/state15/mobile canonical raw15")
     rollout_error: BaseException | None = None
     capture_tail, last_captured_F = 0, None
+    capture_managed_observation = (
+        control is not None and recording_observer is not None and save_video is None and on_frame is None
+    )
 
     def record_capture(composite, phase, frontier, source_step=None):
         nonlocal capture_tail, last_captured_F
@@ -402,6 +405,18 @@ def run_policy(
         except Exception:
             # Capture remains unauthoritative and cannot change execution.
             pass
+
+    def record_post_step(obs, source_step):
+        nonlocal capture_tail, last_captured_F
+        try:
+            composite = compose_obs(obs)
+            frame = composite.astype(np.uint8)
+        except Exception:
+            capture_tail += 1
+            last_captured_F = source_step + 1
+            return None
+        record_capture(frame, "POST_STEP", source_step + 1, source_step)
+        return composite
     trace = trace if trace is not None else get_trace()
     if trace is not None:
         trace.event("measurement_coverage", egl_separate="unavailable", env_step_includes_render=True)
@@ -756,6 +771,9 @@ def run_policy(
                         continue
                     raise
                 episode.observation, episode.frontier = obs, step + 1
+            if capture_managed_observation:
+                # Observe the W1-completed image before fallible Local or G2 bookkeeping.
+                recorded_composite = record_post_step(obs, step)
             if m3:
                 if control.run.grant is not queued_grant:
                     # The owning Actor can renew on a proven pre-submission race.
@@ -819,16 +837,8 @@ def run_policy(
                 if on_frame is not None:
                     on_frame(composite.copy())
                 record_capture(composite, "POST_STEP", step + 1, step)
-            else:
-                recorded_composite = None
-                try:
-                    recorded_composite = compose_obs(obs)
-                    composite = recorded_composite.astype(np.uint8)
-                except Exception:
-                    capture_tail += 1
-                    last_captured_F = step + 1
-                else:
-                    record_capture(composite, "POST_STEP", step + 1, step)
+            elif not capture_managed_observation:
+                recorded_composite = record_post_step(obs, step)
             if (success_check or check_success)(env):
                 streak += 1
                 if streak >= latch:
