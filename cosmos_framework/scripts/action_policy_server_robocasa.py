@@ -92,6 +92,7 @@ from cosmos_framework.inference.robocasa_batch_transactions import (
 )
 from cosmos_framework.inference.robocasa_composite_visual import prepare_robocasa_composite_frame
 from cosmos_framework.inference.robocasa_local_memory_policy import RoboCasaLocalMemoryPolicyAdapter
+from cosmos_framework.model.generator.mot.g2_contracts import validate_g2_language_guidance
 from cosmos_framework.inference.robocasa_session_transactions import (
     MAX_BODY,
     Reply,
@@ -503,7 +504,7 @@ class ActionServerArgs(pydantic.BaseModel):
     # ----- sampling defaults (per-request, used when client doesn't override) --
     seed: int = 0
     """Random seed for ``model.generate_samples_from_batch``."""
-    guidance: float = 1.0
+    guidance: pydantic.StrictFloat = 1.0
     """Guidance scale for denoising."""
     num_steps: int = 30
     """Number of denoising steps."""
@@ -941,8 +942,15 @@ class ActionModelService:
         elif any(value is not None for value in r2_sources):
             raise ValueError("live spatial root and View VAE settings require native R2")
         if g2_profile != "legacy":
-            if g2_profile not in ("g2_r1", "g2_r2") or transaction_options is None or args.guidance != 1.0:
-                raise ValueError("G2 requires existing owned Session transactions, explicit R1/R2 and guidance=1")
+            if g2_profile not in ("g2_r1", "g2_r2") or transaction_options is None:
+                raise ValueError("G2 requires existing owned Session transactions and explicit R1/R2")
+            validate_g2_language_guidance(args.guidance)
+            if args.guidance != 1.0 and (
+                not native_g2 or g2_profile != "g2_r2"
+                or args.transaction_profile != "batch" or args.local_memory_mode != "required"
+                or getattr(args, "history_source", "server_vae") != "sim_shared_vae"
+            ):
+                raise ValueError("G2 NAV language CFG requires owned native R2 batch sim_shared_vae deployment")
             if not native_g2 and not getattr(args, "g2_hooks_factory", None):
                 raise ValueError("G2 requires B's shared model hooks factory; no substitute UND/Reader forward")
             if g2_profile == "g2_r2" and not native_g2 and not getattr(args, "g2_provider_factory", None):
@@ -1449,15 +1457,32 @@ class ActionModelService:
         if runtime is None:
             yield {}
             return
-        if self.model.training or self.cfg.guidance != 1.0:
-            raise ValueError("G2 conditions require fixed-weight eval and guidance=1")
+        if self.model.training:
+            raise ValueError("G2 conditions require fixed-weight eval")
+        validate_g2_language_guidance(self.cfg.guidance)
+        branch = {}
+        if self.cfg.guidance != 1.0:
+            from cosmos_framework.data.generator.action.utils.static_task_text import (
+                effective_text_batch,
+                prepare_empty_static_task_text,
+            )
+
+            authority = self.g2_native_authority
+            if runtime.profile != "g2_r2" or authority is None:
+                raise ValueError("G2 NAV language CFG requires verified native R2 predictions")
+            recipe = authority.text_recipe
+            empty = prepare_empty_static_task_text(recipe, self.model.vlm_processor)
+            branch["_g2_null_text"] = effective_text_batch(
+                (empty,) * len(requests), recipe, special_tokens=self.model.llm_special_tokens,
+                use_float_positions=runtime.hooks.use_float_positions,
+            )
         with runtime.prepare_many(
             requests,
             [p["augmented_prompt"] for p in preps],
             recipe_ids=[p["g2_text_recipe_id"] for p in preps],
             effective_texts=[p["g2_effective_text"] for p in preps],
         ) as kwargs:
-            yield kwargs
+            yield {**kwargs, **branch} if branch else kwargs
 
     def _build_g2_prompt(self, req, *, height, width):
         from cosmos_framework.data.generator.action.utils.static_task_text import (
