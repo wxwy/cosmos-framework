@@ -25,6 +25,11 @@ G2_ABI_VERSION = "psm_g2_c0_v1"
 G2_MODEL_ABI_VERSION = "psm_g2_b1_v1"
 
 
+def validate_g2_language_guidance(guidance):
+    if type(guidance) is not int and (type(guidance) is not float or not math.isfinite(guidance)):
+        raise ValueError("G2 language guidance must be a finite real number")
+
+
 def g2_run_recipe_identity(materialized_recipe):
     """Stable training/serving identity. The G1 snapshot bytes, not its path, bind the run."""
     semantic = dict(materialized_recipe)
