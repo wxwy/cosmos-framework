@@ -59,7 +59,12 @@ from cosmos_framework.model.generator.mot.context_parallel_utils import (
 )
 from cosmos_framework.model.generator.mot.cosmos3_vfm_network import Cosmos3VFMNetwork, Cosmos3VFMNetworkConfig
 from cosmos_framework.model.generator.mot.diffusion_cache import _velocity_pathways
-from cosmos_framework.model.generator.mot.g2_contracts import G2ConditionBatch, move_g2_condition
+from cosmos_framework.model.generator.mot.g2_contracts import (
+    EffectiveTextBatch,
+    G2ConditionBatch,
+    move_g2_condition,
+    validate_g2_language_guidance,
+)
 from cosmos_framework.model.generator.mot.inference_text_kv_memory import (
     InferenceTextKVMemoryState,
     UndKVCache,
@@ -338,6 +343,29 @@ class OmniMoTModel(ImaginaireModel):
             # ranks. Only the local Reader work depends on local presence.
             tokens = target.prepare_global_tokens(features, condition.views, prepared=tokens)
         return dataclasses.replace(condition, text_features=features, global_tokens=tokens)
+
+    @torch.no_grad()
+    def _prepare_g2_null_condition(
+        self, condition: G2ConditionBatch, null_text: EffectiveTextBatch, *, net=None
+    ) -> G2ConditionBatch:
+        """Change direct text while retaining the conditional Reader output."""
+        text = condition.text
+        if (
+            not isinstance(null_text, EffectiveTextBatch)
+            or len(null_text.lengths) != len(text.lengths)
+            or not all(null_text.dropped)
+            or (null_text.formatter_id, null_text.tokenizer_id, null_text.dropout_id)
+            != (text.formatter_id, text.tokenizer_id, text.dropout_id)
+            or condition.gen_text_kv is None
+            or condition.global_kv is None
+            or not all(condition.global_present)
+        ):
+            raise ValueError("G2 language CFG requires frozen empty text and prepared native R2 Global/GEN K/V")
+        target = net or self.net
+        features = target.prepare_und_text(null_text)
+        return dataclasses.replace(
+            condition, text=null_text, text_features=features, gen_text_kv=target.prepare_gen_text_kv(features)
+        )
 
     def __init__(self, config: OmniMoTModelConfig):
         super().__init__()
@@ -3790,6 +3818,7 @@ class OmniMoTModel(ImaginaireModel):
         upsample_seed: int | None = None,
         _local_memory_prefixes: tuple[torch.Tensor | None, ...] | None = None,
         _g2_condition: G2ConditionBatch | None = None,
+        _g2_null_text: EffectiveTextBatch | None = None,
         use_prefix_text_kv_cache: bool = True,
         use_prefix_pack_templates: bool = True,
         use_prefix_projection_cache: bool = True,
@@ -3958,9 +3987,18 @@ class OmniMoTModel(ImaginaireModel):
             condition_mask,
             has_noisy_actions,
         ) = self._prepare_inference_data(data_batch, seed, has_negative_prompt)
+        if _g2_null_text is not None and (_g2_condition is None or guidance == 1.0):
+            raise ValueError("G2 null text is only used for direct language CFG")
         if _g2_condition is not None:
-            if guidance != 1.0 or use_batched_cfg or upsample_task is not None:
-                raise ValueError("G2 conditions currently require guidance=1, no batched CFG or prompt upsampling")
+            validate_g2_language_guidance(guidance)
+            if use_batched_cfg or upsample_task is not None:
+                raise ValueError("G2 conditions do not support batched CFG or prompt upsampling")
+            if guidance != 1.0 and (
+                _g2_null_text is None or has_negative_prompt or skip_text_tokens_for_cfg or normalize_cfg
+                or guidance_interval is not None or velocity_postprocess_builder is not None
+                or (self.parallel_dims is not None and self.parallel_dims.cfgp_enabled)
+            ):
+                raise ValueError("G2 CFG requires sequential full-step native empty-caption guidance")
             if getattr(self, "_diffusion_cache", None) is not None:
                 raise ValueError("G2 diffusion-layer residual caching has not been validated")
             _g2_condition = self.prepare_g2_condition(_g2_condition, net=net)
@@ -3988,6 +4026,12 @@ class OmniMoTModel(ImaginaireModel):
             # the whole diffusion request; disable inference fast paths whose cache
             # contracts do not yet include Local K/V.
             use_batched_cfg = False
+
+        uncond_gen_data_clean = gen_data_clean
+        if _g2_null_text is not None:
+            uncond_gen_data_clean = dataclasses.replace(
+                gen_data_clean, g2_condition=self._prepare_g2_null_condition(_g2_condition, _g2_null_text, net=net)
+            )
 
         if n_sample is not None:
             assert n_sample == len(initial_noise), (
@@ -4114,7 +4158,7 @@ class OmniMoTModel(ImaginaireModel):
                 uncond_packed_sequence_template = self._pack_input_sequence(
                     sequence_plans,
                     uncond_tokens,
-                    gen_data_clean,
+                    uncond_gen_data_clean,
                     zero_timesteps,
                     include_end_of_generation_token=include_end_of_generation_token,
                     skip_text_tokens=skip_text_tokens_for_cfg,
@@ -4272,7 +4316,7 @@ class OmniMoTModel(ImaginaireModel):
                         timestep=timestep,
                         text_tokens=tokens,
                         sequence_plans=sequence_plans,
-                        gen_data_clean=gen_data_clean,
+                        gen_data_clean=uncond_gen_data_clean if tokens is uncond_tokens else gen_data_clean,
                         skip_text_tokens=skip_text_tokens,
                         packed_sequence_template=packed_sequence_template,
                         memory=memory,
