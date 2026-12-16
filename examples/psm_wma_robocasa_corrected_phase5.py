@@ -603,6 +603,7 @@ class JobLifecycle:
             "semantic_digest": _json_digest(semantic),
             "config_digest": self.report["config_digest"],
             "effective_data_source": effective_data_source,
+            **({"c1b": self.report["c1b"]} if "c1b" in self.report else {}),
         }
         if getattr(self.args, "no_ttt", False):
             # Keep worker choices auditable per launch; workers=0 legacy metadata stays identical.
@@ -1172,7 +1173,18 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
     lock = verify_root_child_lock(args)
     os.environ["HF_HUB_OFFLINE"] = "1"
     check_edge_checkpoint(str(args.edge))
-    if g2_recipe is None:
+    c1b = getattr(args, "c1b_workspace", None) is not None
+    if c1b:
+        if g2_recipe is not None or getattr(args, "no_ttt", False):
+            raise ValueError("C1b requires the original G1 Local-TTT architecture")
+        import c1b_runtime
+
+        if Path(c1b_runtime.__file__).resolve() != (
+            args.root_worktree / "scripts/g2/composite/c1b_runtime.py"
+        ).resolve(strict=True):
+            raise ValueError("C1b input module must come from the pinned root")
+        c1b_runtime.validate_run(args, lock)
+    elif g2_recipe is None:
         check_droid_dcp(args.base_checkpoint)
     else:
         g2_recipe.check_init_checkpoint(args.base_checkpoint)
@@ -1197,6 +1209,8 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
     cache_catalog_ms = (time.perf_counter() - stage) * 1000
     contract = CorrectedRoboCasaPolicyContract.from_cache_catalog(cache)
     overlay_config(config, args, contract, resume_checkpoint=resume)
+    if c1b:
+        c1b_runtime.setup_checkpoint(config, resume=resume is not None)
     tokenizer = config.model.config.vlm_config.tokenizer
     stage = time.perf_counter()
     g2_adapter = g2_recipe.data_adapter() if g2_recipe is not None else None
@@ -1231,6 +1245,8 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
         if not isinstance(allowed, frozenset) or not allowed:
             raise ValueError("formal G2 requires verified nonempty G1 Train episode keys")
     catalog = ExactWindowLocalCatalog(dataset, ttt_tbptt_steps=args.t, allowed_episode_keys=allowed)
+    if c1b:
+        catalog = c1b_runtime.pair_catalog(args, catalog)
     local_catalog_ms = (time.perf_counter() - stage) * 1000
     dataset_init = {
         "verified_index_hit": True,
@@ -1244,7 +1260,7 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
         "total_ms": (time.perf_counter() - init_start) * 1000,
     }
     if (
-        catalog.manifest_digest != cache.manifest_sha256
+        (catalog.atomic_manifest if c1b else catalog.manifest_digest) != cache.manifest_sha256
         or catalog.raw.contract.vae_encode_contract != contract.vae_encode_contract
     ):
         raise ValueError("预检期间 cache VAE authority 漂移")
@@ -1309,6 +1325,8 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
             else {}
         ),
     }
+    if c1b:
+        report["c1b"] = catalog.receipt
     semantic = training_identity(args, config, report)
     loader_profile = profile_from_args(args)
     if loader_profile.workers:
@@ -1369,6 +1387,8 @@ def parser() -> argparse.ArgumentParser:
         "--no-ttt", action="store_true", help="Independent matched Packed128 baseline; never a G1 Resume override"
     )
     result.add_argument("--phase", choices=("fresh", "resume"), required=True)
+    result.add_argument("--c1b-workspace", type=Path, help="C1b project recipe, bound by the pinned root")
+    result.add_argument("--c1b-pilot", action="store_true", help="Isolated C1b diagnostic, never formal")
     result.add_argument(
         "--g2-recipe",
         type=Path,
@@ -1457,6 +1477,8 @@ def _telemetry_sample_interval(stop_after_iter: int | None) -> int:
 
 def main(argv: list[str] | None = None) -> None:
     args = parser().parse_args(argv)
+    if args.c1b_pilot and args.c1b_workspace is None:
+        raise ValueError("--c1b-pilot requires --c1b-workspace")
     g2_recipe = _g2_recipe(args)
     spawn_profile = _g2_runtime_loader(args, g2_recipe)
     profile_from_args(args)  # Reject invalid opt-in settings before CUDA/distributed setup.
