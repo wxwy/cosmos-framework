@@ -184,6 +184,7 @@ def get_action_robocasa_exact_window_cached_sft_dataset(
     episode_shuffle_seed: int = 42,
     catalog: RoboCasaExactWindowCacheCatalog | None = None,
     verified_index: VerifiedExactWindowIndex | None = None,
+    dataset_factory: Any | None = None,
     g2_adapter: G2TrainingDataAdapter | None = None,
     static_task_text_recipe: dict | None = None,
 ) -> Dataset:
@@ -197,7 +198,10 @@ def get_action_robocasa_exact_window_cached_sft_dataset(
     if verified_index is not None:
         verified_index.check_catalog(catalog)
     contract = CorrectedRoboCasaPolicyContract.from_cache_catalog(catalog)
-    source_reader = RoboCasaExactWindowSourceReader(catalog, source_root, verified_index=verified_index)
+    source_reader = RoboCasaExactWindowSourceReader(
+        catalog, source_root, verified_index=verified_index,
+        **({"dataset_factory": dataset_factory} if dataset_factory is not None else {}),
+    )
     if (g2_adapter is None) != (static_task_text_recipe is None):
         raise ValueError("G2 data adapter and shared static text recipe must be enabled together")
     raw = RoboCasaExactWindowCachedDataset(catalog, source_reader, contract, g2_adapter=g2_adapter)

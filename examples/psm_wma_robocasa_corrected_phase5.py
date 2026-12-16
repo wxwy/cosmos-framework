@@ -1081,15 +1081,16 @@ def _execution_stop_iteration(args: argparse.Namespace) -> int:
             raise FileExistsError("G2 benchmark requires a new job namespace")
         return g2_benchmark
     if formal_until is not None:
+        cycle = 100000 if getattr(args, "c1b_run", None) else 30000
         if (
             stop_after is not None
             or args.job_name.startswith("bounded_")
             or type(formal_until) is not int
             or not 1 <= formal_until <= args.max_iter
-            or (args.max_iter, args.warmup, args.save_iter) != (30000, 500, 100)
+            or (args.max_iter, args.warmup, args.save_iter) != (cycle, 500, 100)
             or getattr(args, "audit_missing_grads", False)
         ):
-            raise ValueError("formal execution budget requires 1..30000 and schedule 30000/500/100; no diagnostics")
+            raise ValueError(f"formal execution budget requires 1..{cycle} and schedule {cycle}/500/100; no diagnostics")
         return formal_until
     if getattr(args, "audit_missing_grads", False) and stop_after != 3:
         raise ValueError("--audit-missing-grads requires fresh bounded --stop-after-iter 3")
@@ -1237,6 +1238,7 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
         tokenizer_config=tokenizer,
         catalog=cache,
         verified_index=verified_index,
+        **({"dataset_factory": c1b_runtime.IndexedAtomicDataset} if c1b and getattr(args, "c1b_run", None) else {}),
         **(
             {"g2_adapter": g2_adapter, "static_task_text_recipe": dataclasses.asdict(g2_recipe.text)}
             if g2_recipe is not None
@@ -1424,7 +1426,7 @@ def parser() -> argparse.ArgumentParser:
         "--formal-execution-until",
         type=int,
         default=None,
-        help="Stop a formal job at a committed optimizer iteration without changing its 30000/500/100 schedule",
+        help="Stop at a committed optimizer iteration without changing the schedule (100k for C1b, 30k otherwise)",
     )
     result.add_argument(
         "--dataset-index-root",
