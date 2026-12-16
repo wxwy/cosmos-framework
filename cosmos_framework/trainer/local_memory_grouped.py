@@ -173,9 +173,12 @@ class GroupedLocalMemoryTrainer(ImaginaireTrainer):
             or producer.transform_rng_mode != "legacy_global"
             or (planner.world_size, planner.active_ga, planner.b_stream, planner.catalog.ttt_tbptt_steps)
             != (4, 4, 8, 16)
-            or getattr(planner.catalog.raw, "g2_adapter", None) is None
+            or (
+                getattr(planner.catalog.raw, "g2_adapter", None) is None
+                and not callable(getattr(planner.catalog, "c1b_spawn_sources", None))
+            )
         ):
-            raise ValueError("G2 Spawn requires a native legacy_global world4/GA4/B8/T16 stream")
+            raise ValueError("G2 Spawn requires a native legacy_global world4/GA4/B8/T16 stream with G2 or C1b sources")
         if spawn_loader_profile is None and (g2_provider_factory is not None or g2_provider_kwargs is not None):
             raise ValueError("G2 worker provider settings require a Spawn loader")
         if spawn_stop_after_iteration is not None and (

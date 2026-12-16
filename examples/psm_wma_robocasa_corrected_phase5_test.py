@@ -21,6 +21,56 @@ from examples import psm_wma_robocasa_corrected_phase5 as phase5
 phase5._load_runtime()
 
 
+def _mixed_args(**changes):
+    settings = dict(
+        c1b_spawn_workers=8, c1b_run="formal", c1b_workspace=Path("/data"), c1b_resume_03=True,
+        job_name="c1b_formal_03", phase="resume", no_ttt=False, num_workers=0, full_segment_prefetch=False,
+        transform_rng_mode="legacy_global", world_size=4, ga=4, b=8, t=16,
+    )
+    return SimpleNamespace(**{**settings, **changes})
+
+
+def test_c1b_bounded_runtime(monkeypatch):
+    monkeypatch.setenv("PSM_V3_COMPACT_CACHED_VIDEO", "1")
+    p = phase5._g2_runtime_loader(_mixed_args(), None)
+    assert (p.workers, p.persistent_workers, p.prefetch_factor) == (8, True, 1)
+    assert p.async_identity()["max_inflight_packets"] == 8
+    with pytest.raises(ValueError, match="C1b Spawn"):
+        phase5._g2_runtime_loader(_mixed_args(), object())
+    monkeypatch.delenv("PSM_V3_COMPACT_CACHED_VIDEO")
+    with pytest.raises(ValueError, match="C1b Spawn"):
+        phase5._g2_runtime_loader(_mixed_args(), None)
+
+
+@pytest.mark.parametrize("change", [
+    dict(c1b_run=None), dict(no_ttt=True), dict(c1b_pilot=True), dict(num_workers=2),
+    dict(c1b_spawn_workers=4), dict(full_segment_prefetch=True), dict(c1b_workspace=None),
+    dict(g2_spawn_workers=8), dict(ga=2), dict(transform_rng_mode="consumer_keyed_v1"),
+])
+def test_c1b_spawn_rejects_unmatched_profiles(monkeypatch, change):
+    monkeypatch.setenv("PSM_V3_COMPACT_CACHED_VIDEO", "1")
+    with pytest.raises(ValueError, match="C1b Spawn"):
+        phase5._g2_runtime_loader(_mixed_args(**change), None)
+
+
+@pytest.mark.parametrize("change", [
+    dict(job_name="c1b_formal_04"), dict(phase="fresh"), dict(c1b_run="rehearsal"),
+    dict(c1b_spawn_workers=0), dict(g2_recipe=Path("fake")), dict(no_ttt=True), dict(c1b_workspace=None),
+])
+def test_c1b_checkpoint_pair_is_specific_to_03(change):
+    with pytest.raises(ValueError, match="C1b 03"):
+        phase5._expected_source_identity(_mixed_args(**change))
+
+
+def test_c1b_03_rejects_modified_owner(tmp_path):
+    args = _mixed_args(output_root=tmp_path)
+    job = phase5.job_namespace(args)
+    job.mkdir(parents=True)
+    (job / phase5.JOB_IDENTITY).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="frozen launch"):
+        phase5.check_job_namespace(args)
+
+
 @pytest.mark.parametrize("ga", (1, 2, 3))
 def test_trigger_length_and_resume_offset(ga: int) -> None:
     loader = phase5.GroupedTriggerLoader(5, ga)

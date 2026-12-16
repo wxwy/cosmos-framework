@@ -182,6 +182,20 @@ def _nottt4_source_gate_disabled(args: argparse.Namespace) -> bool:
 
 
 def _expected_source_identity(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    # This pair is the immutable authority of exactly one existing checkpoint.
+    # verify_root_child_lock independently checks the actual runtime pair.
+    if getattr(args, "c1b_resume_03", False):
+        if (
+            args.phase != "resume"
+            or args.job_name != "c1b_formal_03"
+            or getattr(args, "c1b_run", None) != "formal"
+            or getattr(args, "c1b_spawn_workers", None) != 8
+            or getattr(args, "no_ttt", False)
+            or getattr(args, "g2_recipe", None) is not None
+            or getattr(args, "c1b_workspace", None) is None
+        ):
+            raise ValueError("C1b 03 compatibility is limited to its formal Spawn resume")
+        return "a43752ad1a1b345387199ae6929b539f027ad0b4", "ec70f3c7ee34fb24976fee691e9fca3f10ddc056"
     if _nottt4_source_gate_disabled(args):
         return NOTTT4_UNCHECKED_SOURCE, NOTTT4_UNCHECKED_SOURCE
     return args.expected_root, args.expected_child
@@ -277,6 +291,10 @@ def check_job_namespace(args: argparse.Namespace, semantic: dict[str, Any] | Non
         raise ValueError("bounded diagnostic checkpoint must not be resumed as formal training")
     if (path / JOB_IDENTITY).is_symlink():
         raise ValueError("job identity symlink is forbidden")
+    if getattr(args, "c1b_resume_03", False) and (
+        _file_sha256(path / JOB_IDENTITY) != "a5da1e36eaa2d73d11c7e111af66c4139872c77d7a8913a32273687bf3a768dc"
+    ):
+        raise ValueError("C1b 03 checkpoint owner differs from the frozen launch")
     record = json.loads((path / JOB_IDENTITY).read_text())
     if _nottt4_resume_without_job_identity(args):
         # Owner opt-out for the one existing formal No-TTT job. Do not compare
@@ -612,11 +630,18 @@ class JobLifecycle:
                 record["cpu_loader_runtime"] = profile.identity()
         if "g2_loader_runtime" in self.report:
             record["g2_loader_runtime"] = self.report["g2_loader_runtime"]
+        if "c1b_loader_runtime" in self.report:
+            if verify_root_child_lock(self.args) != self.report["lock"]:
+                raise ValueError("C1b runtime changed between preflight and launch")
+            record["c1b_loader_runtime"] = self.report["c1b_loader_runtime"]
         if "nottt4_legacy_source_resume" in self.report:
             record["nottt4_legacy_source_resume"] = self.report["nottt4_legacy_source_resume"]
         if _owner_g1_cross_pair_resume(self.args):
             record["owner_cross_pair_resume"] = self.report["owner_cross_pair_resume"]
         (launch / "launch.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+        if "c1b_loader_runtime" in record:
+            runtime = record["c1b_loader_runtime"]
+            print("C1B_SPAWN_ATTEMPT", runtime["attempt"], runtime["start_iteration"], flush=True)
         if self.args.phase == "fresh":
             for name in ("config.pkl", "config.yaml"):
                 with (self.path / name).open("xb") as out:
@@ -670,6 +695,8 @@ def _agree_preflight(args: argparse.Namespace, *, fixed_recipe_identity: str | N
     # Also reject inconsistent per-rank resolved configs before a writer is installed.
     identities = [None] * args.world_size
     identity = result[0]["config_digest"]
+    if "c1b_loader_runtime" in result[0]:
+        identity = _json_digest({"config_digest": identity, "runtime": result[0]["c1b_loader_runtime"]})
     if _owner_g1_cross_pair_resume(args):
         identity = _json_digest({"config_digest": identity, "audit": result[0]["owner_cross_pair_resume"]})
     torch.distributed.all_gather_object(identities, identity)
@@ -1130,6 +1157,21 @@ def _execution_stop_iteration(args: argparse.Namespace) -> int:
 def _g2_runtime_loader(args: argparse.Namespace, recipe: Any) -> LoaderProfile | None:
     workers = getattr(args, "g2_spawn_workers", 0)
     timeout = getattr(args, "g2_spawn_timeout_s", None)
+    mixed_workers = getattr(args, "c1b_spawn_workers", 0)
+    if mixed_workers:
+        if (
+            mixed_workers != 8
+            or workers or timeout is not None or recipe is not None
+            or getattr(args, "c1b_run", None) not in ("rehearsal", "formal")
+            or getattr(args, "c1b_workspace", None) is None
+            or getattr(args, "no_ttt", False) or getattr(args, "c1b_pilot", False)
+            or getattr(args, "g2_profile_trace", False) or getattr(args, "g2_benchmark_steps", None) is not None
+            or args.num_workers != 0 or args.full_segment_prefetch or args.transform_rng_mode != "legacy_global"
+            or (args.world_size, args.ga, args.b, args.t) != (4, 4, 8, 16)
+            or os.environ.get("PSM_V3_COMPACT_CACHED_VIDEO") != "1"
+        ):
+            raise ValueError("C1b Spawn requires compact world4/GA4/B8/T16, legacy_global and no raw threads")
+        return LoaderProfile(8, 1, True, 600.0)
     if getattr(args, "g2_profile_trace", False) and getattr(args, "g2_benchmark_steps", None) is None:
         raise ValueError("G2 profiler is available only in a bounded benchmark")
     if workers == 0:
@@ -1384,6 +1426,8 @@ def preflight(
         }
     if c1b:
         report["c1b"] = catalog.receipt
+        if spawn_profile is not None:
+            report["c1b_loader_runtime"] = c1b_runtime.loader_runtime(args, lock, spawn_profile, resume)
     semantic = training_identity(args, config, report)
     loader_profile = profile_from_args(args)
     if loader_profile.workers:
@@ -1398,6 +1442,10 @@ def preflight(
     report["training_identity"] = semantic
     # Loader runtime choices are outside this strong digest; model/data/GA/seed remain strict.
     report["config_digest"] = _json_digest({"phase5_digest": digest, "training_identity": semantic})
+    if getattr(args, "c1b_resume_03", False) and (
+        report["config_digest"] != "e008539b5dea20db7f0ae08370a9d4b9487119ef80613b3128e33b9c6252ef76"
+    ):
+        raise ValueError("C1b 03 recomputed checkpoint digest changed")
     if _owner_g1_cross_pair_resume(args):
         report["owner_cross_pair_resume"] = _g1_resume_compatibility(args, report, digest)
         report["config_digest"] = report["owner_cross_pair_resume"]["config_digest"]
@@ -1450,6 +1498,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--phase", choices=("fresh", "resume"), required=True)
     result.add_argument("--c1b-workspace", type=Path, help="C1b project recipe, bound by the pinned root")
     result.add_argument("--c1b-run", choices=("rehearsal", "formal"), help="C1b reviewed mixed-input schedule")
+    result.add_argument("--c1b-spawn-workers", type=int, choices=(0, 8), default=0)
+    result.add_argument("--c1b-resume-03", action="store_true", help="Check the frozen C1b 03 checkpoint lineage")
     result.add_argument("--c1b-pilot", action="store_true", help="Isolated C1b diagnostic, never formal")
     result.add_argument(
         "--g2-recipe",
@@ -1596,8 +1646,8 @@ def main(argv: list[str] | None = None) -> None:
             {
                 "spawn_loader_profile": spawn_profile,
                 "spawn_stop_after_iteration": report["execution_stop_after_iter"],
-                "g2_provider_factory": g2_recipe.provider_factory,
-                "g2_provider_kwargs": g2_recipe.provider_kwargs,
+                "g2_provider_factory": g2_recipe.provider_factory if g2_recipe is not None else None,
+                "g2_provider_kwargs": g2_recipe.provider_kwargs if g2_recipe is not None else None,
             }
             if spawn_profile is not None
             else {}

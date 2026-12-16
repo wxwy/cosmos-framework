@@ -182,16 +182,24 @@ class NoTTTAsyncLoader(NoTTTCpuLoader):
         from cosmos_framework.trainer.no_ttt_async_recipe import AsyncRecipe
 
         self.producer, self.profile, self.planner = producer, profile, planner
-        self.recipe = (
-            AsyncRecipe.from_producer(
+        catalog = producer.catalog
+        self._c1b_sources = getattr(catalog, "c1b_spawn_sources", None)
+        if self._c1b_sources is not None:
+            if recipe is not None or g2_provider_factory is not None or g2_provider_kwargs is not None:
+                raise ValueError("C1b requires its verified mixed sources, without a test recipe or G2 provider")
+            if not catalog.raw.compact_cached_video or profile.workers != 8 or not profile.persistent_workers:
+                raise ValueError("C1b requires compact cached video and eight persistent workers")
+            # This factory belongs to the root validated by Phase5. As for G2, only
+            # reconstruction metadata crosses spawn, never a parent model or RNG.
+            self.recipe = catalog.c1b_worker_recipe(producer, profile)
+            self._cache_records = None
+        else:
+            self.recipe = recipe if recipe is not None else AsyncRecipe.from_producer(
                 producer, profile, g2_provider_factory=g2_provider_factory, g2_provider_kwargs=g2_provider_kwargs
             )
-            if recipe is None
-            else recipe
-        )
+            self._cache_records = {record.key: record for record in catalog.raw.catalog.episodes}
         self.g2 = getattr(self.recipe, "g2", None)
         self.file_witnesses = recipe is None  # injected synthetic recipes have no external data files
-        self._cache_records = {record.key: record for record in producer.catalog.raw.catalog.episodes}
         if len(pickle.dumps(self.recipe, protocol=5)) > 64 * 1024**2:
             raise ValueError("async CPU metadata recipe exceeds 64MiB")
         self.sampler = PreviewSampler()
@@ -246,8 +254,11 @@ class NoTTTAsyncLoader(NoTTTCpuLoader):
     def _request_versions(self, request):
         if not self.file_witnesses:
             return ()
-        raw = self.producer.catalog.raw
-        record = self._cache_records[request.episode.key]
+        if self._c1b_sources is not None:
+            raw, record = self._c1b_sources(request)
+        else:
+            raw = self.producer.catalog.raw
+            record = self._cache_records[request.episode.key]
         pairs = (
             (raw.catalog.cache_root, record.relative_path),
             (raw.source_reader.source_root, raw.source_reader._bound[record.key].data_file),
@@ -278,7 +289,10 @@ class NoTTTAsyncLoader(NoTTTCpuLoader):
         self.index = 0
         self.record_trace = self.serial < 3 or self.serial % 1000 == 0
         self.metrics = {
-            "schema": "nottt_async_loader_timing_v1" if self.g2 is None else "g2_async_loader_timing_v1",
+            "schema": (
+                "c1b_async_loader_timing_v1" if self._c1b_sources is not None
+                else "nottt_async_loader_timing_v1" if self.g2 is None else "g2_async_loader_timing_v1"
+            ),
             "trainer_pid": os.getpid(),
             "worker_pids": [],
             "loader_profile": self.profile.async_identity(),
