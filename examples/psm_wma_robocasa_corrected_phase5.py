@@ -1135,6 +1135,12 @@ def _g2_runtime_loader(args: argparse.Namespace, recipe: Any) -> LoaderProfile |
     return LoaderProfile(workers, 1, True, 120.0 if timeout is None else timeout)
 
 
+def _rank_planner(args: argparse.Namespace, catalog: Any, rank: int) -> Any:
+    if getattr(args, "c1b_run", None):
+        return catalog.c1_planner(rank)
+    return ExactWindowRankPlanner(catalog, rank=rank, world_size=args.world_size, b_stream=args.b, active_ga=args.ga)
+
+
 def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindowLocalCatalog, Any]:
     g2_recipe = _g2_recipe(args)  # Required run fields are checked before CUDA/data access.
     spawn_profile = _g2_runtime_loader(args, g2_recipe)
@@ -1177,10 +1183,14 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
     if c1b:
         if g2_recipe is not None or getattr(args, "no_ttt", False):
             raise ValueError("C1b requires the original G1 Local-TTT architecture")
-        import c1b_runtime
+        if getattr(args, "c1b_run", None):
+            import c1b_formal as c1b_runtime
+        else:
+            import c1b_runtime
 
+        module = "c1b_formal.py" if getattr(args, "c1b_run", None) else "c1b_runtime.py"
         if Path(c1b_runtime.__file__).resolve() != (
-            args.root_worktree / "scripts/g2/composite/c1b_runtime.py"
+            args.root_worktree / "scripts/g2/composite" / module
         ).resolve(strict=True):
             raise ValueError("C1b input module must come from the pinned root")
         c1b_runtime.validate_run(args, lock)
@@ -1211,6 +1221,8 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
     overlay_config(config, args, contract, resume_checkpoint=resume)
     if c1b:
         c1b_runtime.setup_checkpoint(config, resume=resume is not None)
+        if getattr(args, "c1b_run", None):
+            c1b_runtime.validate_config(config, args, job_namespace(args), resume)
     tokenizer = config.model.config.vlm_config.tokenizer
     stage = time.perf_counter()
     g2_adapter = g2_recipe.data_adapter() if g2_recipe is not None else None
@@ -1276,7 +1288,7 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
     )
     if g2_recipe is not None:
         digest = _json_digest({"phase5": digest, "g2_recipe_identity": g2_recipe.identity})
-    planner = ExactWindowRankPlanner(catalog, rank=0, world_size=args.world_size, b_stream=args.b, active_ga=args.ga)
+    planner = _rank_planner(args, catalog, 0)
     plan = planner.plan_window(planner.initial_frontier())
     report = {
         "lock": lock,
@@ -1299,7 +1311,9 @@ def preflight(args: argparse.Namespace) -> tuple[dict[str, Any], Any, ExactWindo
             else {}
         ),
         "execution_scope": (
-            "g2_benchmark_diagnostic"
+            "c1b_rehearsal"
+            if getattr(args, "c1b_run", None) == "rehearsal"
+            else "g2_benchmark_diagnostic"
             if getattr(args, "g2_benchmark_steps", None) is not None
             else "bounded_diagnostic"
             if getattr(args, "stop_after_iter", None) is not None
@@ -1388,6 +1402,7 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--phase", choices=("fresh", "resume"), required=True)
     result.add_argument("--c1b-workspace", type=Path, help="C1b project recipe, bound by the pinned root")
+    result.add_argument("--c1b-run", choices=("rehearsal", "formal"), help="C1b reviewed mixed-input schedule")
     result.add_argument("--c1b-pilot", action="store_true", help="Isolated C1b diagnostic, never formal")
     result.add_argument(
         "--g2-recipe",
@@ -1477,8 +1492,8 @@ def _telemetry_sample_interval(stop_after_iter: int | None) -> int:
 
 def main(argv: list[str] | None = None) -> None:
     args = parser().parse_args(argv)
-    if args.c1b_pilot and args.c1b_workspace is None:
-        raise ValueError("--c1b-pilot requires --c1b-workspace")
+    if int(args.c1b_pilot) + int(bool(args.c1b_run)) != int(args.c1b_workspace is not None):
+        raise ValueError("C1b requires a workspace and exactly one of --c1b-pilot or --c1b-run")
     g2_recipe = _g2_recipe(args)
     spawn_profile = _g2_runtime_loader(args, g2_recipe)
     profile_from_args(args)  # Reject invalid opt-in settings before CUDA/distributed setup.
@@ -1515,7 +1530,7 @@ def main(argv: list[str] | None = None) -> None:
 
         trainer.g2_evidence_dir = job_namespace(args)
         install_g2_training(model, trainer, g2_recipe, report)
-    planner = ExactWindowRankPlanner(catalog, rank=rank, world_size=args.world_size, b_stream=args.b, active_ga=args.ga)
+    planner = _rank_planner(args, catalog, rank)
     producer = ExactWindowSegmentProducer(
         catalog,
         config_digest=report["config_digest"],
@@ -1569,6 +1584,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     trainer.grouped_observer = observer
     install_checkpoint_save_telemetry(trainer.checkpointer, observer)
+    if args.c1b_run:
+        import c1b_formal
+
+        c1b_formal.install(trainer, args, job_namespace(args), observer, rank, catalog, report)
     profiler = None
     if args.g2_profile_trace:
         trace_dir = job_namespace(args) / "monitor"
@@ -1604,6 +1623,8 @@ def main(argv: list[str] | None = None) -> None:
         or observer.completed != expected_iteration - start_iteration
     ):
         raise RuntimeError("Phase5 完成的 optimizer iteration 不匹配")
+    if args.c1b_run:
+        trainer.grouped_observer.finish(expected_iteration)
     lifecycle.close()
     if g2_recipe is not None:
         controller = trainer._g2_stage_controller
