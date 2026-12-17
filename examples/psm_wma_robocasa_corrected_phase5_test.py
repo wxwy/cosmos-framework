@@ -62,6 +62,26 @@ def test_c1b_checkpoint_pair_is_specific_to_03(change):
         phase5._expected_source_identity(_mixed_args(**change))
 
 
+def test_c1b_04_recovery_requires_exact_profile_and_owner(tmp_path):
+    args = _mixed_args(output_root=tmp_path, job_name="c1b_formal_04", c1b_resume_03=False,
+                       c1b_resume_04=True, formal_execution_until=100000)
+    assert phase5._expected_source_identity(args) == (
+        "e45ceda2cf9171b465e584b0b12e803426ef6192", "d1a4ef270a4cb26b2a0e94c749091a3987393265"
+    )
+    for change in (
+        dict(job_name="c1b_formal_03"), dict(phase="fresh"), dict(c1b_run="rehearsal"),
+        dict(c1b_spawn_workers=0), dict(g2_recipe=Path("fake")), dict(no_ttt=True),
+        dict(c1b_workspace=None), dict(c1b_resume_03=True), dict(formal_execution_until=3000),
+    ):
+        with pytest.raises(ValueError, match="C1b 04"):
+            phase5._expected_source_identity(SimpleNamespace(**{**vars(args), **change}))
+    job = phase5.job_namespace(args)
+    job.mkdir(parents=True)
+    (job / phase5.JOB_IDENTITY).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="C1b 04 checkpoint owner"):
+        phase5.check_job_namespace(args)
+
+
 def test_c1b_03_rejects_modified_owner(tmp_path):
     args = _mixed_args(output_root=tmp_path)
     job = phase5.job_namespace(args)

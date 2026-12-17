@@ -184,6 +184,20 @@ def _nottt4_source_gate_disabled(args: argparse.Namespace) -> bool:
 def _expected_source_identity(args: argparse.Namespace) -> tuple[str | None, str | None]:
     # This pair is the immutable authority of exactly one existing checkpoint.
     # verify_root_child_lock independently checks the actual runtime pair.
+    if getattr(args, "c1b_resume_04", False):
+        if (
+            args.phase != "resume"
+            or args.job_name != "c1b_formal_04"
+            or getattr(args, "c1b_resume_03", False)
+            or getattr(args, "c1b_run", None) != "formal"
+            or getattr(args, "c1b_spawn_workers", None) != 8
+            or getattr(args, "no_ttt", False)
+            or getattr(args, "g2_recipe", None) is not None
+            or getattr(args, "c1b_workspace", None) is None
+            or getattr(args, "formal_execution_until", None) != 100000
+        ):
+            raise ValueError("C1b 04 compatibility requires its formal 100k Spawn resume")
+        return "e45ceda2cf9171b465e584b0b12e803426ef6192", "d1a4ef270a4cb26b2a0e94c749091a3987393265"
     if getattr(args, "c1b_resume_03", False):
         if (
             args.phase != "resume"
@@ -291,6 +305,10 @@ def check_job_namespace(args: argparse.Namespace, semantic: dict[str, Any] | Non
         raise ValueError("bounded diagnostic checkpoint must not be resumed as formal training")
     if (path / JOB_IDENTITY).is_symlink():
         raise ValueError("job identity symlink is forbidden")
+    if getattr(args, "c1b_resume_04", False) and (
+        _file_sha256(path / JOB_IDENTITY) != "13c2a4dda13dec9c828880b72a7f5a7d6bb257c350ccbd45f11e54f172ea862a"
+    ):
+        raise ValueError("C1b 04 checkpoint owner differs from the frozen launch")
     if getattr(args, "c1b_resume_03", False) and (
         _file_sha256(path / JOB_IDENTITY) != "a5da1e36eaa2d73d11c7e111af66c4139872c77d7a8913a32273687bf3a768dc"
     ):
@@ -1442,6 +1460,10 @@ def preflight(
     report["training_identity"] = semantic
     # Loader runtime choices are outside this strong digest; model/data/GA/seed remain strict.
     report["config_digest"] = _json_digest({"phase5_digest": digest, "training_identity": semantic})
+    if getattr(args, "c1b_resume_04", False) and (
+        report["config_digest"] != "5a6b2995c4d5a7cde52f0629e95fd5e7784f48447250cb7ad007db2864a1e189"
+    ):
+        raise ValueError("C1b 04 recomputed checkpoint digest changed")
     if getattr(args, "c1b_resume_03", False) and (
         report["config_digest"] != "e008539b5dea20db7f0ae08370a9d4b9487119ef80613b3128e33b9c6252ef76"
     ):
@@ -1500,6 +1522,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--c1b-run", choices=("rehearsal", "formal"), help="C1b reviewed mixed-input schedule")
     result.add_argument("--c1b-spawn-workers", type=int, choices=(0, 8), default=0)
     result.add_argument("--c1b-resume-03", action="store_true", help="Check the frozen C1b 03 checkpoint lineage")
+    result.add_argument("--c1b-resume-04", action="store_true", help="Verify the frozen C1b 04 100k checkpoint lineage")
     result.add_argument("--c1b-pilot", action="store_true", help="Isolated C1b diagnostic, never formal")
     result.add_argument(
         "--g2-recipe",
