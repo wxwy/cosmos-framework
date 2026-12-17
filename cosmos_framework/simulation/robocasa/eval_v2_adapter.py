@@ -114,6 +114,11 @@ class NativeEpisode:
         instruction = metadata.get("lang")
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("actual Episode language instruction is required")
+        provider = None
+        if "c1_protocol" in self.settings:
+            from scripts.g2.composite.c1_oracle import EpisodePrompt
+
+            provider = EpisodePrompt(self.settings["c1_protocol"], attempt["task"], instruction, self.env)
         try:
             raw = json.dumps(metadata, default=str, allow_nan=False, ensure_ascii=False).encode()
             scene["episode_metadata"] = (
@@ -183,6 +188,8 @@ class NativeEpisode:
         ):
 
             def action(row):
+                if provider is not None:
+                    provider.observe(row["source_step"] + 1)
                 actions.write(json.dumps(row, allow_nan=False) + "\n")
                 actions.flush()
 
@@ -214,6 +221,8 @@ class NativeEpisode:
                     value["transaction"]["timing"] = result["timing"]
                 if g2_request is not None:
                     value["g2_request"] = g2_request
+                if provider is not None:
+                    value["c1_prompt"] = provider.receipt(value["source_step"])
                 if first_local is None:
                     first_local = value["local_memory"]
                 predictions.write(json.dumps(value, allow_nan=False) + "\n")
@@ -284,6 +293,7 @@ class NativeEpisode:
                         on_cleanup=cleaned,
                         on_progress=progress,
                         language_instruction=instruction,
+                        **({"episode_prompt": provider.prompt_at} if provider is not None else {}),
                         http_client=http_client,
                         on_frame=(lambda frame: media_call("frame", frame)) if rollout_enabled else None,
                         video_fps=20,

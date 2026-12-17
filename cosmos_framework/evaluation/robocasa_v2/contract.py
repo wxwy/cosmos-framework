@@ -185,8 +185,23 @@ def build_manifest(
         required | {"g2"},
         required | {project_key},
         required | {"g2", project_key},
+        required | {"c1_protocol"},
     ):
         raise ValueError("complete experiment identity required")
+    if "c1_protocol" in experiment:
+        protocol = experiment["c1_protocol"]
+        if (
+            not isinstance(protocol, dict)
+            or set(protocol) != {"revision", "group", "checkpoint_metadata_sha256", "prompt_sha256", "oracle_sha256"}
+            or protocol["revision"] != "c1-online-v1"
+            or protocol["group"] not in ("A", "B", "C", "D", "E")
+            or any(not isinstance(protocol[k], str) or not _SHA.fullmatch(protocol[k])
+                   for k in ("checkpoint_metadata_sha256", "prompt_sha256", "oracle_sha256"))
+            or local_memory != "required"
+            or len(tasks) != (18 if protocol["group"] in ("D", "E") else 16)
+            or episodes != 50 or seed != 0
+        ):
+            raise ValueError("invalid C1 simulation protocol")
     # An optional *explicit* project-owned model runtime identity does not
     # relax any historical manifest. Existing G1/G2 manifests stay byte-exact
     # with exactly their original field sets. New configs must bind the

@@ -275,6 +275,7 @@ def run_policy(
     success_check: Callable | None = None,
     on_frame: Callable | None = None,
     language_instruction: str | None = None,
+    episode_prompt: Callable[[int], str] | None = None,
     http_client=None,
     trace=None,
     g2_runtime=None,
@@ -391,6 +392,12 @@ def run_policy(
                 with measured("boundary_history_drain", source_step=step, stratum=stratum):
                     local_payload = local_memory_client.payload(0) if local_memory_client is not None else None
                 decision_prompt, request_options = prompt, {}
+                if episode_prompt is not None:
+                    if g2_runtime is not None or action_horizon != 16:
+                        raise ValueError("C1 prompt requires the native H16 Local policy")
+                    decision_prompt = episode_prompt(step)
+                    if not isinstance(decision_prompt, str) or not decision_prompt.strip():
+                        raise ValueError("missing decision instruction")
                 if g2_runtime is not None:
                     if local_payload["consumer_step"] != step:
                         raise RuntimeError("G2 decision source frame differs from the completed Local frontier")
