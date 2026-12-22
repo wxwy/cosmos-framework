@@ -199,7 +199,11 @@ def build_manifest(
                    for k in ("checkpoint_metadata_sha256", "prompt_sha256", "oracle_sha256"))
             or local_memory != "required"
             or len(tasks) != (18 if protocol["group"] in ("D", "E") else 16)
-            or episodes != 50 or seed != 0
+            # Historical 50-episode manifests remain valid and byte-exact.
+            # The project binds each reduced-budget run to an eligible
+            # checkpoint; the shared contract binds its exact group budget.
+            or episodes not in (50, {"B": 40, "C": 40, "E": 10}.get(protocol["group"], 50))
+            or seed != 0
         ):
             raise ValueError("invalid C1 simulation protocol")
     # An optional *explicit* project-owned model runtime identity does not
