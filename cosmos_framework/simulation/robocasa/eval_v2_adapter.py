@@ -180,6 +180,14 @@ class NativeEpisode:
                 return sink.prediction(index, result)
             return media_call("prediction", index, result)
 
+        monitor = None
+        monitor_error = None
+        if provider is not None and self.settings["c1_protocol"]["group"] in ("B", "C"):
+            try:
+                from scripts.g2.composite.c1_physical import Monitor
+                monitor = Monitor(self.env, attempt["task"])
+            except Exception as exc:
+                monitor_error = repr(exc)
         start = time.monotonic()
         policy_error = None
         with (
@@ -188,8 +196,16 @@ class NativeEpisode:
         ):
 
             def action(row):
+                nonlocal monitor, monitor_error
                 if provider is not None:
                     provider.observe(row["source_step"] + 1)
+                if monitor is not None:
+                    try:
+                        row = dict(row, physical_v1=monitor.step())
+                    except Exception as exc:
+                        monitor, monitor_error = None, repr(exc)
+                if monitor_error:
+                    row = dict(row, physical_error=monitor_error)
                 actions.write(json.dumps(row, allow_nan=False) + "\n")
                 actions.flush()
 
