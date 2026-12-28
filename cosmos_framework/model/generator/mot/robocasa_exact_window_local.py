@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -367,7 +368,12 @@ class ExactWindowSegmentProducer:
         ):
             raise ValueError("Local catalog/source identity 已漂移")
         getter = raw.__getitem__ if raw_getter is None else raw_getter
-        items = tuple((step, getter(episode.flat_start + step)) for step in range(max(0, start - 1), start + expected))
+        # C2's isolated rolling raw source may pin a complete Episode bundle
+        # across the native segment. Existing Atomic/G1/C1b readers do not
+        # advertise this capability and retain the original behavior.
+        capture = getattr(raw, "capture_segment", None) if raw_getter is None else None
+        with capture() if capture is not None else nullcontext():
+            items = tuple((step, getter(episode.flat_start + step)) for step in range(max(0, start - 1), start + expected))
         return PreparedExactWindowSegment(request, items)
 
     def materialize(self, prepared: PreparedExactWindowSegment) -> SegmentBatch:
@@ -491,3 +497,4 @@ def gather_exact_window_same_index(segments: tuple[SegmentBatch, ...], index: in
         tuple(segment.consumer_payload[0][index] for segment in selected),
         tuple(int(segment.consumer_step[0, index]) for segment in selected),
     )
+
