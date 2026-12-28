@@ -156,3 +156,29 @@ def test_atomic_episode_cannot_switch_subtask_to_hide_static_text_drift():
     provider.task = replace(provider.task, subtask_id="new-subtask", enhanced_instruction="Changed current facts.")
     with pytest.raises(ValueError, match="static initial instruction changed"):
         adapter(sample)
+
+
+def test_explicit_composite_occurrences_can_change_text_without_resetting_episode():
+    provider, adapter, sample = setup_fixture(False)
+    provider.supports_occurrence_text = True
+    base = provider.read_common
+    occurrence = 0
+    def read_common(**kwargs):
+        data = base(**kwargs)
+        identity = replace(data["identity"], scene_id="robocasa365_composite_000000",
+                           subtask_id=f"composite_000000_occurrence_{occurrence:04d}")
+        return dict(data, identity=identity, subtask_occurrence=occurrence,
+                    static_task_text=replace(data["static_task_text"], subtask_id=identity.subtask_id,
+                                             enhanced_instruction=f"Context for occurrence {occurrence}."))
+    provider.read_common = read_common
+    first = adapter(sample)
+    occurrence = 1
+    second = adapter(sample)
+    assert first["g2_sample_identity"].episode_id == second["g2_sample_identity"].episode_id
+    assert first["g2_sample_identity"].subtask_id != second["g2_sample_identity"].subtask_id
+    assert first["static_task_text"] != second["static_task_text"]
+    occurrence = 0
+    assert adapter(sample)["static_task_text"] == first["static_task_text"]
+    provider.supports_occurrence_text = False
+    with pytest.raises(ValueError, match="unverified Composite subtask occurrence scope"):
+        adapter(sample)

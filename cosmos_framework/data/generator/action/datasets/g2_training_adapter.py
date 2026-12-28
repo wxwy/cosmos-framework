@@ -61,7 +61,7 @@ class G2TrainingDataAdapter:
         if provider.identity != recipe.data_identity or not provider.evidence_scope:
             raise ValueError("offline provider/data identity mismatch")
         self.provider, self.recipe = provider, recipe
-        self._static_ids: OrderedDict[str, str] = OrderedDict()
+        self._static_ids: OrderedDict[tuple[str, str], str] = OrderedDict()
 
     def __call__(self, sample: dict[str, Any]) -> dict[str, Any]:
         task, episode, frame = (sample[key] for key in ("task_class", "episode_index", "start_frame"))
@@ -98,7 +98,21 @@ class G2TrainingDataAdapter:
         original_action = sample["action"]
         if original_action.shape != (17, 15) or not torch.equal(state15[5:], original_action[0, 5:]):
             raise ValueError("DATA_B must preserve the existing EEF10 handling")
-        asset_key = identity.episode_id  # Atomic training episode is one subtask.
+        # Atomic retains its strict one-subtask-per-episode invariant. Only an
+        # explicitly occurrence-aware provider can certify a Composite boundary.
+        occurrence = common.get("subtask_occurrence")
+        if occurrence is None:
+            asset_key = (identity.episode_id, "")
+        else:
+            if (
+                getattr(self.provider, "supports_occurrence_text", False) is not True
+                or type(occurrence) is not int
+                or occurrence < 0
+                or identity.scene_id != f"robocasa365_composite_{episode:06d}"
+                or identity.subtask_id != f"composite_{episode:06d}_occurrence_{occurrence:04d}"
+            ):
+                raise ValueError("unverified Composite subtask occurrence scope")
+            asset_key = (identity.episode_id, identity.subtask_id)
         previous = self._static_ids.get(asset_key)
         if previous is not None and previous != text.identity:
             raise ValueError("static initial instruction changed within one subtask")
