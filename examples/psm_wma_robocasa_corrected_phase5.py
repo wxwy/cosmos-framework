@@ -1209,6 +1209,10 @@ def _g2_runtime_loader(args: argparse.Namespace, recipe: Any) -> LoaderProfile |
 
 
 def _rank_planner(catalog, args, recipe, *, rank):
+    if getattr(args, "c2_spec", None) is not None:
+        if recipe is None or getattr(args, "c1b_run", None):
+            raise ValueError("C2 requires its separate G2 mixed plan")
+        return catalog.c2_planner(rank=rank)
     if getattr(args, "c1b_run", None):
         if recipe is not None:
             raise ValueError("C1b cannot share the G2 fixed batch plan")
@@ -1274,6 +1278,17 @@ def preflight(
     os.environ["HF_HUB_OFFLINE"] = "1"
     check_edge_checkpoint(str(args.edge))
     c1b = getattr(args, "c1b_workspace", None) is not None
+    c2 = getattr(args, "c2_spec", None) is not None
+    if (getattr(g2_recipe, "provider_factory", None) == "c2_formal:open_verified_c2_provider") != c2:
+        raise ValueError("C2 provider and explicit C2 spec must be used together")
+    if c2:
+        import c2_formal
+
+        if c1b or Path(c2_formal.__file__).resolve() != (
+            args.root_worktree / "scripts/g2/composite/c2_formal.py"
+        ).resolve(strict=True):
+            raise ValueError("C2 requires its isolated input module from the pinned root")
+        c2_formal.validate_run(args, g2_recipe)
     if c1b:
         if g2_recipe is not None or getattr(args, "no_ttt", False):
             raise ValueError("C1b requires the original G1 Local-TTT architecture")
@@ -1313,6 +1328,9 @@ def preflight(
     cache_catalog_ms = (time.perf_counter() - stage) * 1000
     contract = CorrectedRoboCasaPolicyContract.from_cache_catalog(cache)
     overlay_config(config, args, contract, resume_checkpoint=resume)
+    if c2:
+        # A rolling retirement watermark may only follow a durable DCP.
+        config.checkpoint.dcp_async_mode_enabled = False
     if c1b:
         c1b_runtime.setup_checkpoint(config, resume=resume is not None)
         if getattr(args, "c1b_run", None):
@@ -1354,6 +1372,8 @@ def preflight(
     catalog = ExactWindowLocalCatalog(dataset, ttt_tbptt_steps=args.t, allowed_episode_keys=allowed)
     if c1b:
         catalog = c1b_runtime.pair_catalog(args, catalog)
+    elif c2:
+        catalog = c2_formal.pair_catalog(args, catalog, g2_recipe)
     local_catalog_ms = (time.perf_counter() - stage) * 1000
     dataset_init = {
         "verified_index_hit": True,
@@ -1367,7 +1387,7 @@ def preflight(
         "total_ms": (time.perf_counter() - init_start) * 1000,
     }
     if (
-        (catalog.atomic_manifest if c1b else catalog.manifest_digest) != cache.manifest_sha256
+        (catalog.atomic_manifest if c1b or c2 else catalog.manifest_digest) != cache.manifest_sha256
         or catalog.raw.contract.vae_encode_contract != contract.vae_encode_contract
     ):
         raise ValueError("预检期间 cache VAE authority 漂移")
@@ -1383,6 +1403,9 @@ def preflight(
     )
     if g2_recipe is not None:
         digest = _json_digest({"phase5": digest, "g2_recipe_identity": g2_recipe.identity})
+    if c2:
+        digest = _json_digest({"phase5": digest, "c2_plan_sha256": catalog.c2_plan_sha256,
+                               "c2_spec_sha256": args.c2_spec_sha256})
     fixed = getattr(g2_recipe, "fixed_batch_plan", None)
     planner = _rank_planner(catalog, args, g2_recipe, rank=fixed_rank if fixed is not None else 0)
     plan = planner.plan_window(planner.initial_frontier())
@@ -1442,6 +1465,10 @@ def preflight(
             "horizon": planner.horizon,
             "target_effective_consumers": planner.target_effective_consumers,
         }
+    if c2:
+        report["c2"] = {"catalog": catalog.receipt, "plan_sha256": catalog.c2_plan_sha256,
+                        "peak_bytes": catalog.c2_plan["peak_bytes"],
+                        "scope": "native_mixed_preflight"}
     if c1b:
         report["c1b"] = catalog.receipt
         if spawn_profile is not None:
@@ -1524,6 +1551,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--c1b-resume-03", action="store_true", help="Check the frozen C1b 03 checkpoint lineage")
     result.add_argument("--c1b-resume-04", action="store_true", help="Verify the frozen C1b 04 100k checkpoint lineage")
     result.add_argument("--c1b-pilot", action="store_true", help="Isolated C1b diagnostic, never formal")
+    result.add_argument("--c2-spec", type=Path, help="Isolated C2 mixed runtime descriptor")
+    result.add_argument("--c2-spec-sha256")
+    result.add_argument("--c2-plan", type=Path)
+    result.add_argument("--c2-plan-sha256")
+    result.add_argument("--c2-build-plan", action="store_true", help="CPU preflight-only native rolling plan replay")
     result.add_argument(
         "--g2-recipe",
         type=Path,
@@ -1615,6 +1647,11 @@ def main(argv: list[str] | None = None) -> None:
     if int(args.c1b_pilot) + int(bool(args.c1b_run)) != int(args.c1b_workspace is not None):
         raise ValueError("C1b requires a workspace and exactly one of --c1b-pilot or --c1b-run")
     g2_recipe = _g2_recipe(args)
+    if args.c2_spec is None and any((args.c2_spec_sha256, args.c2_plan, args.c2_plan_sha256, args.c2_build_plan)):
+        raise ValueError("C2 options require an explicit isolated spec")
+    if args.c2_spec is not None and (args.c1b_workspace is not None or g2_recipe is None or
+                                      (args.c2_build_plan and not args.preflight)):
+        raise ValueError("C2 must use an isolated G2 recipe, plan build is CPU-only")
     spawn_profile = _g2_runtime_loader(args, g2_recipe)
     profile_from_args(args)  # Reject invalid opt-in settings before CUDA/distributed setup.
     if type(args.num_workers) is not int or not 0 <= args.num_workers <= 16:
@@ -1711,6 +1748,10 @@ def main(argv: list[str] | None = None) -> None:
         import c1b_formal
 
         c1b_formal.install(trainer, args, job_namespace(args), observer, rank, catalog, report)
+    elif args.c2_spec is not None:
+        import c2_formal
+
+        c2_formal.install(trainer, args, observer, rank, catalog, report)
     profiler = None
     if args.g2_profile_trace:
         trace_dir = job_namespace(args) / "monitor"
@@ -1746,7 +1787,7 @@ def main(argv: list[str] | None = None) -> None:
         or observer.completed != expected_iteration - start_iteration
     ):
         raise RuntimeError("Phase5 完成的 optimizer iteration 不匹配")
-    if args.c1b_run:
+    if args.c1b_run or args.c2_spec is not None:
         trainer.grouped_observer.finish(expected_iteration)
     lifecycle.close()
     if g2_recipe is not None:
@@ -1783,3 +1824,4 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
