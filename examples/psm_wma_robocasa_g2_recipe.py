@@ -132,6 +132,7 @@ class G2RunRecipe:
     @property
     def identity(self):
         payload = asdict(self)
+        payload["training"] = self.training.identity_payload()
         if self.init_mode == "g1_model_only":
             payload.pop("init_mode", None)
         return g2_run_recipe_identity(payload)

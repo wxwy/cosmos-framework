@@ -557,3 +557,27 @@ def test_stage_a_zero_cosine_anneal_schedule_and_resume():
     assert lrs[4]["gen"] == pytest.approx(1e-5 * 0.05)
     assert lrs[4]["action_adapter"] == pytest.approx(5e-5 * 0.05)
     assert controller.state_dict()["group_updates"] == {"global": 5, "gen": 5, "action_adapter": 5}
+
+
+def test_matched_baseline_peak_lrs_are_explicit_and_reach_optimizer():
+    from cosmos_framework.trainer.g2_training import _hash
+
+    legacy = plan_fixture(a=0, b=3)
+    old_body = asdict(legacy)
+    old_body.pop("peak_learning_rates")
+    assert legacy.identity == _hash(old_body)
+    assert legacy.peak_lr(ParameterGroup.GEN) == 1e-5
+    rates = {"global": 5e-5, "gen": 5e-5, "action_adapter": 2.5e-4}
+    matched = replace(legacy, peak_learning_rates=rates)
+    assert matched.identity != legacy.identity
+    assert G2TrainingPlan.from_dict(matched.identity_payload()) == matched
+    model, optimizer, scheduler, live = setup_fixture(matched)
+    for group in optimizer.param_groups:
+        role = ParameterGroup(group["g2_role"])
+        assert group["lr"] == pytest.approx(rates[role.value] * matched.schedule(role).factor(0, matched.active_steps(role)))
+    for row in scheduler.inventory():
+        if row["group"] in rates:
+            assert row["peak_lr"] == rates[row["group"]]
+    for invalid in ({"gen": 5e-5}, dict(rates, gen=-1), dict(rates, gen=float("nan")), dict(rates, extra=1)):
+        with pytest.raises(ValueError, match="peak learning rates"):
+            replace(legacy, peak_learning_rates=invalid)

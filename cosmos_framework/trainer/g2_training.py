@@ -105,6 +105,9 @@ class G2TrainingPlan:
     global_schedule: GroupSchedule | None
     gen_schedule: GroupSchedule
     action_schedule: GroupSchedule
+    # Explicit opt-in for matched-baseline experiments. Legacy plans retain
+    # their original rates and exact plan/recipe identity.
+    peak_learning_rates: dict[str, float] | None = None
 
     def __post_init__(self):
         if self.profile not in {"R1", "R2"}:
@@ -135,6 +138,12 @@ class G2TrainingPlan:
             raise ValueError("S_B, effective consumers and batch/GA/world must be explicitly positive")
         if (self.global_schedule is None) != (self.profile == "R1"):
             raise ValueError("R1 must have no Global schedule; R2 requires one")
+        if self.peak_learning_rates is not None:
+            rates = self.peak_learning_rates
+            if (type(rates) is not dict or set(rates) != {role.value for role in self.roles}
+                    or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in rates.values())):
+                raise ValueError("explicit positive finite peak learning rates must cover exactly the plan roles")
+            object.__setattr__(self, "peak_learning_rates", dict(rates))
         for role in self.roles:
             self.schedule(role).factor(0, self.active_steps(role))
 
@@ -164,9 +173,18 @@ class G2TrainingPlan:
             )
         )
 
+    def identity_payload(self) -> dict[str, Any]:
+        body = asdict(self)
+        if self.peak_learning_rates is None:
+            body.pop("peak_learning_rates")
+        return body
+
     @property
     def identity(self) -> str:
-        return _hash(asdict(self))
+        return _hash(self.identity_payload())
+
+    def peak_lr(self, role: ParameterGroup) -> float:
+        return PEAK_LR[role] if self.peak_learning_rates is None else self.peak_learning_rates[role.value]
 
     @property
     def required_checkpoint_iterations(self) -> tuple[int, ...]:
@@ -362,7 +380,7 @@ class G2StageController:
                 role = ParameterGroup(group["g2_role"])
                 enabled = role in self.active_roles
                 factor = self.plan.schedule(role).factor(self.group_updates[role.value], self.plan.active_steps(role))
-                group["lr"] = PEAK_LR[role] * factor if enabled else 0.0
+                group["lr"] = self.plan.peak_lr(role) * factor if enabled else 0.0
                 group["weight_decay"] = group["g2_weight_decay"] if enabled else 0.0
 
     def _synchronize(self, actual_consumers: int) -> int:
@@ -533,7 +551,7 @@ class G2StageController:
                 "group": self.roles[name].value if name in self.roles else "frozen",
                 "requires_grad": parameter.requires_grad,
                 "lr": by_id.get(id(parameter), {}).get("lr", 0.0),
-                "peak_lr": PEAK_LR[self.roles[name]] if name in self.roles else 0.0,
+                "peak_lr": self.plan.peak_lr(self.roles[name]) if name in self.roles else 0.0,
             }
             for name, parameter in sorted(self.named.items())
         ]

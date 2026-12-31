@@ -1452,7 +1452,7 @@ def preflight(
             {
                 "g2_recipe_identity": g2_recipe.identity,
                 "g2_data": dataset._dataset.g2_adapter.summary(),
-                "g2_training_plan": dataclasses.asdict(g2_recipe.training),
+                "g2_training_plan": g2_recipe.training.identity_payload(),
             }
             if g2_recipe is not None
             else {}
