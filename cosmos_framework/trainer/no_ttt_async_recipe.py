@@ -262,7 +262,12 @@ class AsyncRecipe:
             raise ValueError("async CPU recipe exceeds 1MiB metadata bound")
         return result
 
-    def build(self):
+    def build_parts(self):
+        """Reconstruct the original verified source, cache and transform for a worker.
+
+        An opt-in mixed catalog may compose this native Atomic source with its
+        own verified source; preparation, CFG and transport remain unchanged.
+        """
         from cosmos_framework.data.generator.action.datasets.action_sft_dataset import ActionSFTDataset
         from cosmos_framework.data.generator.action.datasets.robocasa_exact_window_cache import (
             RoboCasaExactWindowCacheCatalog,
@@ -343,8 +348,14 @@ class AsyncRecipe:
             ttt_tbptt_steps=self.ttt_steps,
             allowed_episode_keys=None if adapter is None else adapter.provider.train_episode_keys,
         )
+        return local, reader, transform
+
+    def build(self):
+        from cosmos_framework.model.generator.mot.robocasa_exact_window_local import ExactWindowSegmentProducer
+
+        local, reader, transform = self.build_parts()
         producer = ExactWindowSegmentProducer(local, config_digest=self.config_digest)
-        return AsyncWorkerState(producer, rate=rate, cache_reader=reader, transform=transform)
+        return AsyncWorkerState(producer, rate=self.rate, cache_reader=reader, transform=transform)
 
 
 class AsyncWorkerState:
@@ -408,3 +419,4 @@ class AsyncWorkerState:
         if torch.cuda.is_initialized():
             raise RuntimeError("async worker unexpectedly initialized CUDA")
         return segment, events
+

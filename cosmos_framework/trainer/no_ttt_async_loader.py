@@ -184,7 +184,18 @@ class NoTTTAsyncLoader(NoTTTCpuLoader):
         self.producer, self.profile, self.planner = producer, profile, planner
         catalog = producer.catalog
         self._c1b_sources = getattr(catalog, "c1b_spawn_sources", None)
-        if self._c1b_sources is not None:
+        self._g2_mixed_paths = getattr(catalog, "g2_mixed_spawn_paths", None)
+        if self._g2_mixed_paths is not None:
+            if (recipe is not None or self._c1b_sources is not None or not g2_provider_factory
+                    or not isinstance(g2_provider_kwargs, dict) or profile.workers != 8
+                    or not profile.persistent_workers):
+                raise ValueError("mixed G2 requires the verified native eight-worker recipe")
+            self.recipe = catalog.g2_mixed_worker_recipe(
+                producer, profile, g2_provider_factory=g2_provider_factory,
+                g2_provider_kwargs=g2_provider_kwargs
+            )
+            self._cache_records = None
+        elif self._c1b_sources is not None:
             if recipe is not None or g2_provider_factory is not None or g2_provider_kwargs is not None:
                 raise ValueError("C1b requires its verified mixed sources, without a test recipe or G2 provider")
             if not catalog.raw.compact_cached_video or profile.workers != 8 or not profile.persistent_workers:
@@ -254,6 +265,12 @@ class NoTTTAsyncLoader(NoTTTCpuLoader):
     def _request_versions(self, request):
         if not self.file_witnesses:
             return ()
+        if self._g2_mixed_paths is not None:
+            paths = tuple(self._g2_mixed_paths(request))
+            if not paths or any(not Path(p).is_absolute() or Path(p).resolve(strict=True) != Path(p)
+                                for p in paths) or len(set(paths)) != len(paths):
+                raise ValueError("mixed G2 source witness paths are not canonical")
+            return _versions(paths)
         if self._c1b_sources is not None:
             raw, record = self._c1b_sources(request)
         else:
@@ -524,3 +541,4 @@ class NoTTTAsyncLoader(NoTTTCpuLoader):
                 self.active_rng = None
             self.pending = self.preview = None
             self.sampler.jobs.clear()
+
