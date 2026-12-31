@@ -29,6 +29,10 @@ def g2_run_recipe_identity(materialized_recipe):
     """Stable training/serving identity. The G1 snapshot bytes, not its path, bind the run."""
     semantic = dict(materialized_recipe)
     semantic.pop("g1_config_path")
+    # Omitted and explicit-null optional rates are the same legacy recipe.
+    training = semantic.get("training")
+    if isinstance(training, dict) and training.get("peak_learning_rates") is None:
+        semantic["training"] = {k: v for k, v in training.items() if k != "peak_learning_rates"}
     return hashlib.sha256(json.dumps(semantic, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
